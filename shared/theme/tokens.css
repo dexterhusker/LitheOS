@@ -1,0 +1,419 @@
+/*
+ * Design tokens. Every colour, radius and blur in LitheOS comes from here.
+ * Components never hard-code colours: use these variables (or the Tailwind names below).
+ * The theme is set with <html data-theme="light|dark">, the accent with data-accent="...".
+ */
+@import 'tailwindcss';
+
+:root {
+  --lithe-radius-sm: 8px;
+  --lithe-radius-md: 12px;
+  --lithe-radius-lg: 18px;
+  --lithe-blur: 24px;
+  /* Glass (Settings → Personalisation): opacity of see-through surfaces and of popups.
+     mount() sets both from the settings; with no compositor surfaces use their solid colour. */
+  --lithe-glass: 0.76;
+  --lithe-popup-glass: 0.96;
+  --lithe-font-sans: 'Inter', 'SF Pro Text', system-ui, sans-serif;
+  --lithe-font-mono: 'Noto Sans Mono', 'DejaVu Sans Mono', 'Liberation Mono', monospace;
+
+  /* accent (blue by default; see the data-accent rules below) */
+  --lithe-accent: #007aff;
+  --lithe-on-accent: #ffffff;
+  --lithe-selection: color-mix(in srgb, var(--lithe-accent) 26%, transparent);
+  --lithe-focus-ring: color-mix(in srgb, var(--lithe-accent) 55%, transparent);
+
+  /* light */
+  --lithe-bg: #f5f5f7;
+  --lithe-surface-solid: #ffffff;
+  --lithe-popup-solid: #f2f2f5;
+  --lithe-surface: color-mix(in srgb, var(--lithe-surface-solid) calc(var(--lithe-glass) * 100%), transparent);
+  --lithe-popup: color-mix(in srgb, var(--lithe-popup-solid) calc(var(--lithe-popup-glass) * 100%), transparent);
+  --lithe-tile: rgba(255, 255, 255, 0.75);
+  --lithe-border: rgba(0, 0, 0, 0.08);
+  --lithe-border-strong: rgba(0, 0, 0, 0.16);
+  --lithe-text: #1d1d1f;
+  --lithe-text-muted: #6e6e73;
+  --lithe-hover: rgba(0, 0, 0, 0.05);
+  --lithe-pressed: rgba(0, 0, 0, 0.1);
+  --lithe-control: rgba(0, 0, 0, 0.1);
+  --lithe-knob: #ffffff;
+  --lithe-field: #ffffff;
+  --lithe-danger: #ff3b30;
+  --lithe-success: #34c759;
+  --lithe-success-soft: rgba(52, 199, 89, 0.15);
+  --lithe-warning: #c77700;
+  --lithe-warning-soft: rgba(255, 159, 10, 0.16);
+  --lithe-danger-soft: rgba(255, 59, 48, 0.12);
+  /* the installer's dotted canvas */
+  --lithe-dots: rgba(0, 0, 0, 0.09);
+  /* the installer's partition map: one colour per kind of partition */
+  --lithe-part-system: #8e8e93;
+  --lithe-part-reserved: #aeaeb2;
+  --lithe-part-swap: #af52de;
+  --lithe-part-windows: #0a84ff;
+  --lithe-part-linux: #28b14c;
+  --lithe-part-data: #f29500;
+  --lithe-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), 0 6px 20px rgba(0, 0, 0, 0.1);
+  --lithe-scrim: rgba(236, 239, 245, 0.42);
+  --lithe-label-shadow: 0 1px 2px rgba(255, 255, 255, 0.6);
+  --lithe-icon-tile: linear-gradient(160deg, #8e8e93, #636366);
+  --lithe-on-tile: #ffffff;
+  --lithe-knob-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+
+:root[data-theme='dark'] {
+  --lithe-accent: #0a84ff;
+  --lithe-bg: #1c1c1e;
+  --lithe-surface-solid: #2c2c2e;
+  --lithe-popup-solid: #28282b;
+  --lithe-tile: rgba(255, 255, 255, 0.1);
+  --lithe-border: rgba(255, 255, 255, 0.1);
+  --lithe-border-strong: rgba(255, 255, 255, 0.2);
+  --lithe-text: #f5f5f7;
+  --lithe-text-muted: #98989d;
+  --lithe-hover: rgba(255, 255, 255, 0.08);
+  --lithe-pressed: rgba(255, 255, 255, 0.14);
+  --lithe-control: rgba(255, 255, 255, 0.18);
+  --lithe-knob: #f5f5f7;
+  --lithe-field: rgba(255, 255, 255, 0.08);
+  --lithe-danger: #ff453a;
+  --lithe-success: #30d158;
+  --lithe-success-soft: rgba(48, 209, 88, 0.16);
+  --lithe-warning: #ffb340;
+  --lithe-warning-soft: rgba(255, 179, 64, 0.16);
+  --lithe-danger-soft: rgba(255, 69, 58, 0.16);
+  --lithe-dots: rgba(255, 255, 255, 0.08);
+  --lithe-part-system: #7c7c82;
+  --lithe-part-reserved: #8e8e93;
+  --lithe-part-swap: #bf5af2;
+  --lithe-part-windows: #0a84ff;
+  --lithe-part-linux: #30d158;
+  --lithe-part-data: #ff9f0a;
+  --lithe-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.35);
+  --lithe-scrim: rgba(12, 12, 16, 0.5);
+  --lithe-label-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
+  --lithe-icon-tile: linear-gradient(160deg, #636366, #3a3a3c);
+}
+
+/* Accent colours (macOS-like palette); the light and dark variants differ slightly. */
+:root[data-accent='purple'] { --lithe-accent: #a550a7; }
+:root[data-accent='pink'] { --lithe-accent: #f74f9e; }
+:root[data-accent='red'] { --lithe-accent: #ff5257; }
+:root[data-accent='orange'] { --lithe-accent: #f7821b; }
+:root[data-accent='yellow'] { --lithe-accent: #e0a800; --lithe-on-accent: #1d1d1f; }
+:root[data-accent='green'] { --lithe-accent: #4fa83a; }
+:root[data-accent='graphite'] { --lithe-accent: #8c8c8c; }
+:root[data-theme='dark'][data-accent='purple'] { --lithe-accent: #bf5af2; }
+:root[data-theme='dark'][data-accent='pink'] { --lithe-accent: #ff6eb4; }
+:root[data-theme='dark'][data-accent='red'] { --lithe-accent: #ff6961; }
+:root[data-theme='dark'][data-accent='orange'] { --lithe-accent: #ff9f0a; }
+:root[data-theme='dark'][data-accent='yellow'] { --lithe-accent: #ffd60a; }
+:root[data-theme='dark'][data-accent='green'] { --lithe-accent: #30d158; }
+:root[data-theme='dark'][data-accent='graphite'] { --lithe-accent: #98989d; }
+
+/* Window buttons in the "dots" style (traffic lights). */
+:root {
+  --lithe-dot-close: #ff5f57;
+  --lithe-dot-min: #febc2e;
+  --lithe-dot-full: #28c840;
+  --lithe-dot-border: rgba(0, 0, 0, 0.12);
+  --lithe-dot-glyph: rgba(0, 0, 0, 0.6);
+}
+
+/* Accessibility → High contrast: stronger lines and secondary text, solid surfaces. */
+:root[data-contrast='high'] {
+  --lithe-border: rgba(0, 0, 0, 0.42);
+  --lithe-border-strong: rgba(0, 0, 0, 0.7);
+  --lithe-text-muted: #3a3a3c;
+  --lithe-control: rgba(0, 0, 0, 0.28);
+  --lithe-hover: rgba(0, 0, 0, 0.1);
+  --lithe-field: #ffffff;
+}
+:root[data-contrast='high'][data-theme='dark'] {
+  --lithe-border: rgba(255, 255, 255, 0.45);
+  --lithe-border-strong: rgba(255, 255, 255, 0.75);
+  --lithe-text-muted: #d1d1d6;
+  --lithe-control: rgba(255, 255, 255, 0.32);
+  --lithe-hover: rgba(255, 255, 255, 0.14);
+  --lithe-field: #000000;
+}
+
+/* Desktop labels on a picture wallpaper (any theme): light text with a dark halo, like macOS. */
+:root {
+  --lithe-label-on-picture: #ffffff;
+  --lithe-label-shadow-on-picture: 0 1px 3px rgba(0, 0, 0, 0.85), 0 0 1px rgba(0, 0, 0, 0.9);
+}
+
+/* The colour picker: the "+" swatch, the hue strip, the square's ends; text on a custom accent. */
+:root {
+  --lithe-rainbow: conic-gradient(#ff3b30, #ff9500, #ffcc00, #34c759, #00c7be, #007aff, #af52de, #ff2d55, #ff3b30);
+  --lithe-rainbow-strip: linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
+  --lithe-picker-white: #ffffff;
+  --lithe-picker-black: #000000;
+  --lithe-on-light-accent: #1d1d1f;
+  --lithe-on-dark-accent: #ffffff;
+}
+
+/* Fixed swatches of every accent, for accent pickers. */
+:root {
+  --lithe-swatch-blue: #007aff;
+  --lithe-swatch-purple: #a550a7;
+  --lithe-swatch-pink: #f74f9e;
+  --lithe-swatch-red: #ff5257;
+  --lithe-swatch-orange: #f7821b;
+  --lithe-swatch-yellow: #ffc600;
+  --lithe-swatch-green: #62ba46;
+  --lithe-swatch-graphite: #8c8c8c;
+}
+
+@theme inline {
+  --color-accent: var(--lithe-accent);
+  --color-on-accent: var(--lithe-on-accent);
+  --color-selection: var(--lithe-selection);
+  --color-bg: var(--lithe-bg);
+  --color-surface: var(--lithe-surface);
+  --color-surface-solid: var(--lithe-surface-solid);
+  --color-popup: var(--lithe-popup);
+  --color-popup-solid: var(--lithe-popup-solid);
+  --color-tile: var(--lithe-tile);
+  --color-line: var(--lithe-border);
+  --color-line-strong: var(--lithe-border-strong);
+  --color-text: var(--lithe-text);
+  --color-muted: var(--lithe-text-muted);
+  --color-hover: var(--lithe-hover);
+  --color-pressed: var(--lithe-pressed);
+  --color-control: var(--lithe-control);
+  --color-knob: var(--lithe-knob);
+  --color-field: var(--lithe-field);
+  --color-danger: var(--lithe-danger);
+  --color-success: var(--lithe-success);
+  --color-warning: var(--lithe-warning);
+  --color-scrim: var(--lithe-scrim);
+  --color-on-tile: var(--lithe-on-tile);
+  --shadow-knob: var(--lithe-knob-shadow);
+  --radius-sm: var(--lithe-radius-sm);
+  --radius-md: var(--lithe-radius-md);
+  --radius-lg: var(--lithe-radius-lg);
+  --shadow-panel: var(--lithe-shadow);
+  --font-sans: var(--lithe-font-sans);
+  --font-mono: var(--lithe-font-mono);
+}
+
+/* Base styles live in the base layer, so Tailwind utilities on an element always win. */
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+  }
+
+  body {
+    background: var(--lithe-bg);
+    color: var(--lithe-text);
+    font-family: var(--lithe-font-sans);
+    font-size: 13px;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    overflow: hidden;
+  }
+
+  /* Shell surfaces that are see-through when a compositor runs. */
+  html.lithe-transparent,
+  html.lithe-transparent body {
+    background: transparent;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--lithe-focus-ring);
+    outline-offset: 1px;
+  }
+}
+
+/* Default wallpaper: soft colour fields, light and dark versions. */
+:root {
+  --lithe-wallpaper:
+    radial-gradient(ellipse 70% 60% at 15% 20%, #b9d4f5 0%, transparent 70%),
+    radial-gradient(ellipse 60% 55% at 85% 25%, #f3c9dc 0%, transparent 70%),
+    radial-gradient(ellipse 75% 65% at 70% 90%, #c9c2f2 0%, transparent 70%),
+    radial-gradient(ellipse 60% 50% at 10% 95%, #bfe8dd 0%, transparent 70%),
+    #e9edf3;
+}
+
+:root[data-theme='dark'] {
+  --lithe-wallpaper:
+    radial-gradient(ellipse 70% 60% at 15% 20%, #1d3a63 0%, transparent 70%),
+    radial-gradient(ellipse 60% 55% at 85% 25%, #4a2240 0%, transparent 70%),
+    radial-gradient(ellipse 75% 65% at 70% 90%, #2d2560 0%, transparent 70%),
+    radial-gradient(ellipse 60% 50% at 10% 95%, #143d38 0%, transparent 70%),
+    #121318;
+}
+
+.lithe-wallpaper {
+  background: var(--lithe-wallpaper);
+  background-size: cover;
+  background-position: center;
+}
+
+/* The other built-in wallpapers (Settings → Personalisation), light and dark. */
+:root {
+  --lithe-wp-dusk:
+    radial-gradient(ellipse 80% 70% at 20% 10%, #ffd3b5 0%, transparent 70%),
+    radial-gradient(ellipse 70% 60% at 85% 30%, #f6a8c4 0%, transparent 70%),
+    radial-gradient(ellipse 90% 70% at 50% 100%, #8e7fd8 0%, transparent 75%),
+    #f1d9e4;
+  --lithe-wp-meadow:
+    radial-gradient(ellipse 80% 60% at 15% 85%, #a8e6b8 0%, transparent 70%),
+    radial-gradient(ellipse 70% 60% at 85% 15%, #fff1b8 0%, transparent 70%),
+    radial-gradient(ellipse 70% 70% at 70% 80%, #9ad7d1 0%, transparent 70%),
+    #e8f3e6;
+  --lithe-wp-graphite:
+    radial-gradient(ellipse 80% 70% at 25% 20%, #d9dde3 0%, transparent 70%),
+    radial-gradient(ellipse 70% 70% at 80% 85%, #b9bfc9 0%, transparent 70%),
+    #cdd2d9;
+}
+:root[data-theme='dark'] {
+  --lithe-wp-dusk:
+    radial-gradient(ellipse 80% 70% at 20% 10%, #5a3326 0%, transparent 70%),
+    radial-gradient(ellipse 70% 60% at 85% 30%, #5b2340 0%, transparent 70%),
+    radial-gradient(ellipse 90% 70% at 50% 100%, #2b2160 0%, transparent 75%),
+    #17121c;
+  --lithe-wp-meadow:
+    radial-gradient(ellipse 80% 60% at 15% 85%, #17442c 0%, transparent 70%),
+    radial-gradient(ellipse 70% 60% at 85% 15%, #403a17 0%, transparent 70%),
+    radial-gradient(ellipse 70% 70% at 70% 80%, #123f3c 0%, transparent 70%),
+    #0f1612;
+  --lithe-wp-graphite:
+    radial-gradient(ellipse 80% 70% at 25% 20%, #3a3d43 0%, transparent 70%),
+    radial-gradient(ellipse 70% 70% at 80% 85%, #24272c 0%, transparent 70%),
+    #18191c;
+}
+.lithe-wallpaper-dusk { background: var(--lithe-wp-dusk); }
+.lithe-wallpaper-meadow { background: var(--lithe-wp-meadow); }
+.lithe-wallpaper-graphite { background: var(--lithe-wp-graphite); }
+/* Matte: one calm colour (Settings can pick another, set inline). */
+:root { --lithe-wp-matte: #d9dce1; --lithe-pattern: #1d1d1f; }
+:root[data-theme='dark'] { --lithe-wp-matte: #1e1f23; --lithe-pattern: #ffffff; }
+.lithe-wallpaper-matte { background: var(--lithe-wp-matte); }
+
+/* Terminal colours (ANSI palette), light and dark. */
+:root {
+  --lithe-term-bg: #ffffff;
+  --lithe-term-fg: #1d1d1f;
+  --lithe-term-cursor: #1d1d1f;
+  --lithe-term-black: #1d1d1f;
+  --lithe-term-red: #c4362f;
+  --lithe-term-green: #2c8a3a;
+  --lithe-term-yellow: #9a6b00;
+  --lithe-term-blue: #1f5fd1;
+  --lithe-term-magenta: #9b3fb0;
+  --lithe-term-cyan: #157f8c;
+  --lithe-term-white: #b8b8bd;
+  --lithe-term-bright-black: #6e6e73;
+  --lithe-term-bright-white: #1d1d1f;
+}
+:root[data-theme='dark'] {
+  --lithe-term-bg: #1c1c1e;
+  --lithe-term-fg: #ececf0;
+  --lithe-term-cursor: #ececf0;
+  --lithe-term-black: #2c2c2e;
+  --lithe-term-red: #ff6b61;
+  --lithe-term-green: #5ed37a;
+  --lithe-term-yellow: #f5c84c;
+  --lithe-term-blue: #5aa0ff;
+  --lithe-term-magenta: #d78cf0;
+  --lithe-term-cyan: #5fd1dc;
+  --lithe-term-white: #d7d7dc;
+  --lithe-term-bright-black: #8e8e93;
+  --lithe-term-bright-white: #ffffff;
+}
+
+/* IrisAI's code highlighting: the terminal's colours, so light and dark follow. */
+:root {
+  --lithe-code-keyword: var(--lithe-term-blue);
+  --lithe-code-string: var(--lithe-term-green);
+  --lithe-code-number: var(--lithe-term-magenta);
+  --lithe-code-comment: var(--lithe-text-muted);
+}
+
+/* Thin, quiet scroll bars. */
+/* Scrollbars: a thin thumb that gets fatter (and darker) under the pointer or while dragged,
+   inside a fixed 14px gutter so nothing moves. The track shows faintly when hovered. */
+::-webkit-scrollbar {
+  width: 14px;
+  height: 14px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--lithe-control);
+  border-radius: 14px;
+  border: 4px solid transparent;
+  background-clip: padding-box;
+  min-height: 32px;
+}
+::-webkit-scrollbar-thumb:hover {
+  border-width: 2px;
+  background-color: var(--lithe-text-muted);
+}
+::-webkit-scrollbar-thumb:active {
+  border-width: 2px;
+  background-color: var(--lithe-text);
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-track:hover {
+  background: var(--lithe-hover);
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+@keyframes lithe-pop-in {
+  from { opacity: 0; transform: scale(0.97); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes lithe-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+/* A launching dock icon: jumps away from the screen edge (--lithe-bounce-to) and lands. */
+@keyframes lithe-dock-bounce {
+  0%, 100% { transform: none; animation-timing-function: ease-out; }
+  45% { transform: var(--lithe-bounce-to); animation-timing-function: ease-in; }
+}
+@keyframes lithe-shake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-6px); }
+  75% { transform: translateX(6px); }
+}
+@keyframes lithe-spin {
+  to { transform: rotate(360deg); }
+}
+@keyframes lithe-slide-in {
+  from { opacity: 0; transform: translateX(24px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+/* Accessibility → Reduce motion (and the system's own preference). */
+:root[data-motion='reduce'] *,
+:root[data-motion='reduce'] *::before,
+:root[data-motion='reduce'] *::after {
+  animation-duration: 1ms !important;
+  transition-duration: 1ms !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 1ms !important;
+    transition-duration: 1ms !important;
+  }
+}
+
+/* Settings: the row reached from search or a link lights up for a moment. */
+@keyframes lithe-flash {
+  0%, 30% { background-color: var(--lithe-selection); }
+  100% { background-color: transparent; }
+}
+.lithe-flash {
+  animation: lithe-flash 1.8s ease-out;
+}

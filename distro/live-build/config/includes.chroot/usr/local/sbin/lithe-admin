@@ -1,0 +1,381 @@
+#!/bin/bash
+# lithe-admin — the administrator actions of LitheOS's Settings, run as root through sudo by
+# system/services/admin (adminHelper). One fixed list of verbs; every argument is checked
+# here; file contents come on stdin, never on the command line. Nothing else is possible
+# through it.
+#
+#   lithe-admin apt-install PKG...        install Debian packages (streams apt's progress)
+#   lithe-admin apt-remove PKG...         remove packages
+#   lithe-admin apt-update                refresh the package lists
+#   lithe-admin apt-upgrade               install all updates (streams)
+#   lithe-admin apt-clean                 delete downloaded package files
+#   lithe-admin flatpak-install ID...     install Flathub apps for everyone
+#   lithe-admin flatpak-remove ID...      remove them
+#   lithe-admin flatpak-update            update every Flatpak app
+#   lithe-admin flatpak-remote on|off     Flathub on or off
+#   lithe-admin multiarch                 add 32-bit libraries (i386)
+#   lithe-admin write-conf ID   <stdin>   write one of LitheOS's system files (list below)
+#   lithe-admin remove-conf ID            delete it again
+#   lithe-admin service enable|disable|restart NAME   a system service from a short list
+#   lithe-admin ntp on|off                set the clock from the internet
+#   lithe-admin timezone ZONE             set the time zone
+#   lithe-admin fullname NAME             the real name of the person running it
+#   lithe-admin ufw ARGS...               the firewall (a safe subset of ufw)
+#   lithe-admin ufw-batch       <stdin>   several of those, one per line (one password)
+#   lithe-admin user-add NAME   <stdin>   line 1: real name (base64), line 2: password (base64)
+#   lithe-admin user-del NAME             delete a user and their home
+#   lithe-admin user-admin NAME on|off    administrator (sudo group) or not
+#   lithe-admin timeshift list|create|delete NAME|restore NAME
+#   lithe-admin sysfs PATH VALUE          battery charge limit, GPU power level (paths below)
+#   lithe-admin sysctl swappiness N       how eagerly memory is swapped (0-200)
+#   lithe-admin printer-discover          printers CUPS can see (lpinfo)
+#   lithe-admin printer-add NAME URI      add one (driverless)
+#   lithe-admin printer-remove NAME
+#   lithe-admin update-deploy SRC COMMIT  put a LitheOS build made in SRC (your checkout) on the system
+set -Eeuo pipefail
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive
+
+fail() {
+  echo "lithe-admin: $*" >&2
+  exit 2
+}
+# Tests (never as root): LITHE_ADM_TEST_ROOT=/tmp/x puts what update-deploy writes under that folder.
+R=
+if [[ -n ${LITHE_ADM_TEST_ROOT:-} && $(id -u) != 0 ]]; then R=$LITHE_ADM_TEST_ROOT; fi
+[[ $(id -u) == 0 || -n $R ]] || fail "must run as root"
+verb=${1:-}
+shift || true
+
+PKG_RE='^[a-z0-9][a-z0-9.+-]*(:i386)?$'
+APP_RE='^[A-Za-z0-9_][A-Za-z0-9_.-]*$'
+USER_RE='^[a-z_][a-z0-9_-]{0,30}$'
+
+check_all() {
+  local re=$1 x
+  shift
+  (($#)) || fail "nothing given"
+  for x in "$@"; do
+    if [[ ! $x =~ $re ]]; then fail "not allowed: $x"; fi
+  done
+}
+
+# the files write-conf may write (ID -> path)
+conf_path() {
+  case $1 in
+    xorg-vrr) echo /etc/X11/xorg.conf.d/20-lithe-vrr.conf ;;
+    xorg-gpu) echo /etc/X11/xorg.conf.d/10-lithe-gpu.conf ;;
+    swappiness) echo /etc/sysctl.d/90-lithe-swappiness.conf ;;
+    zram) echo /etc/default/zramswap ;;
+    charge-limit) echo /etc/tmpfiles.d/lithe-charge-limit.conf ;;
+    gpu-power) echo /etc/tmpfiles.d/lithe-gpu-power.conf ;;
+    apt-sources) echo /etc/apt/sources.list ;;
+    apt-backports) echo /etc/apt/sources.list.d/lithe-backports.list ;;
+    unattended) echo /etc/apt/apt.conf.d/52lithe-unattended-upgrades ;;
+    edition) echo /etc/lithe/edition.json ;;
+    timeshift) echo /etc/timeshift/timeshift.json ;;
+    resolved) echo /etc/systemd/resolved.conf.d/lithe.conf ;;
+    *) fail "unknown file: $1" ;;
+  esac
+}
+
+# systemd-resolved (DNS over TLS) is in the image but off. On means: running, and resolv.conf
+# pointing at it, which is how NetworkManager knows to hand it the DNS servers
+resolved_on() {
+  systemctl enable --now systemd-resolved
+  ln -sfn /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+  nmcli general reload || true
+}
+resolved_off() {
+  systemctl disable --now systemd-resolved
+  # NetworkManager's own link (a plain empty file would mean no DNS)
+  if [[ -L /etc/resolv.conf ]]; then
+    rm -f /etc/resolv.conf
+    ln -sf /run/NetworkManager/resolv.conf /etc/resolv.conf
+  fi
+  nmcli general reload || true
+}
+
+# sysfs files LitheOS may write
+sysfs_ok() {
+  [[ $1 =~ ^/sys/class/power_supply/[A-Za-z0-9_]+/charge_control_(end|start)_threshold$ ]] ||
+    [[ $1 =~ ^/sys/class/drm/card[0-9]+/device/power_dpm_force_performance_level$ ]]
+}
+
+case $verb in
+  apt-install)
+    check_all "$PKG_RE" "$@"
+    if printf '%s\n' "$@" | grep -q ':i386$'; then dpkg --add-architecture i386; fi
+    apt-get update -q || true
+    apt-get install -y -o APT::Status-Fd=1 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
+    # asked for by name (Settings → "Install & Enable"): installed already or not, turned on
+    for p in "$@"; do
+      if [[ $p == systemd-resolved ]]; then resolved_on; fi
+    done
+    ;;
+  apt-remove)
+    check_all "$PKG_RE" "$@"
+    apt-get remove -y "$@"
+    ;;
+  apt-update) apt-get update ;;
+  apt-upgrade) apt-get -y -o APT::Status-Fd=1 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade ;;
+  apt-clean) apt-get clean ;;
+  flatpak-install)
+    check_all "$APP_RE" "$@"
+    flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+    flatpak install --system -y --noninteractive flathub "$@"
+    ;;
+  flatpak-remove)
+    check_all "$APP_RE" "$@"
+    flatpak uninstall --system -y --noninteractive "$@"
+    ;;
+  flatpak-update) flatpak update --system -y --noninteractive ;;
+  flatpak-remote)
+    case ${1:-} in
+      on) flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo ;;
+      off) flatpak remote-delete --system --force flathub ;;
+      *) fail "on or off" ;;
+    esac
+    ;;
+  multiarch)
+    dpkg --add-architecture i386
+    apt-get update -q
+    ;;
+  write-conf)
+    target=$(conf_path "${1:-}")
+    mkdir -p "$(dirname "$target")"
+    tmp=$(mktemp "$target.XXXXXX")
+    head -c 65536 >"$tmp"
+    chmod 644 "$tmp"
+    mv "$tmp" "$target"
+    case $1 in
+      swappiness) sysctl -q -p "$target" ;;
+      charge-limit | gpu-power) systemd-tmpfiles --create "$target" ;;
+      zram) if systemctl list-unit-files zramswap.service >/dev/null 2>&1; then systemctl restart zramswap.service; fi ;;
+      resolved) if systemctl is-active -q systemd-resolved; then systemctl restart systemd-resolved; fi ;;
+    esac
+    ;;
+  remove-conf)
+    target=$(conf_path "${1:-}")
+    rm -f "$target"
+    ;;
+  service)
+    action=${1:-}
+    name=${2:-}
+    [[ $action =~ ^(enable|disable|restart)$ ]] || fail "enable, disable or restart"
+    case $name in
+      cups | cups-browsed | ufw | zramswap | systemd-resolved | unattended-upgrades | power-profiles-daemon | bluetooth | ssh) ;;
+      *) fail "not a service LitheOS manages: $name" ;;
+    esac
+    if [[ $action == restart ]]; then
+      systemctl restart "$name"
+    elif [[ $name == systemd-resolved ]]; then
+      if [[ $action == enable ]]; then resolved_on; else resolved_off; fi
+    else
+      systemctl "$action" --now "$name"
+    fi
+    ;;
+  ntp)
+    case ${1:-} in
+      on)
+        if [[ $(timedatectl show -p CanNTP --value) != yes ]]; then fail "no time service is installed (systemd-timesyncd)"; fi
+        timedatectl set-ntp true
+        ;;
+      off) timedatectl set-ntp false ;;
+      *) fail "on or off" ;;
+    esac
+    ;;
+  timezone)
+    # (used when a security level leaves sudo only LitheOS's helpers)
+    [[ ${1:-} =~ ^[A-Za-z_]+(/[A-Za-z0-9_+-]+)*$ && -f /usr/share/zoneinfo/$1 ]] || fail "unknown time zone"
+    timedatectl set-timezone "$1"
+    ;;
+  fullname)
+    user=${SUDO_USER:-}
+    [[ $user =~ $USER_RE ]] || fail "who is asking?"
+    uid=$(id -u "$user")
+    ((uid >= 1000)) || fail "not a person's account"
+    name=${1:-}
+    [[ ${#name} -le 100 && $name != *[:,=]* && $name != *$'\n'* ]] || fail "invalid name"
+    chfn -f "$name" "$user"
+    ;;
+  ufw)
+    command -v ufw >/dev/null || fail "ufw is not installed"
+    sub=${1:-}
+    case $sub in
+      status) ufw status verbose ;;
+      numbered) ufw status numbered ;;
+      enable) ufw --force enable ;;
+      disable) ufw disable ;;
+      reset) ufw --force reset ;;
+      default)
+        [[ ${2:-} =~ ^(allow|deny|reject)$ && ${3:-} =~ ^(incoming|outgoing)$ ]] || fail "default allow|deny incoming|outgoing"
+        ufw default "$2" "$3"
+        ;;
+      allow | deny)
+        # "allow 22/tcp", "allow from 192.168.0.0/16", "allow 47984:48010/udp"
+        if [[ ${2:-} == from ]]; then
+          [[ ${3:-} =~ ^[0-9a-fA-F:.]+(/[0-9]{1,3})?$ ]] || fail "bad address"
+          ufw "$sub" from "$3"
+        else
+          [[ ${2:-} =~ ^[0-9]{1,5}(:[0-9]{1,5})?(/(tcp|udp))?$ ]] || fail "bad port"
+          ufw "$sub" "$2"
+        fi
+        ;;
+      delete)
+        # "delete 3" (rule number) or "delete allow 22/tcp" / "delete allow from 10.0.0.0/8"
+        if [[ ${2:-} =~ ^[0-9]{1,4}$ ]]; then
+          ufw --force delete "$2"
+        elif [[ ${2:-} =~ ^(allow|deny)$ && ${3:-} == from && ${4:-} =~ ^[0-9a-fA-F:.]+(/[0-9]{1,3})?$ ]]; then
+          ufw --force delete "$2" from "$4"
+        elif [[ ${2:-} =~ ^(allow|deny)$ && ${3:-} =~ ^[0-9]{1,5}(:[0-9]{1,5})?(/(tcp|udp))?$ ]]; then
+          ufw --force delete "$2" "$3"
+        else
+          fail "rule"
+        fi
+        ;;
+      *) fail "unknown firewall action" ;;
+    esac
+    ;;
+  printer-discover)
+    command -v lpinfo >/dev/null || fail "CUPS is not installed"
+    lpinfo --timeout 8 -v
+    ;;
+  printer-add)
+    name=${1:-}
+    uri=${2:-}
+    [[ $name =~ ^[A-Za-z0-9_-]{1,60}$ ]] || fail "printer name"
+    [[ $uri =~ ^(ipp|ipps|http|https|dnssd|usb|socket|lpd)://[^[:space:]\'\"\;\`]{1,300}$ ]] || fail "printer address"
+    # driverless (IPP Everywhere / AirPrint), which every printer sold since ~2015 speaks
+    lpadmin -p "$name" -E -v "$uri" -m everywhere
+    ;;
+  printer-remove)
+    [[ ${1:-} =~ ^[A-Za-z0-9_-]{1,60}$ ]] || fail "printer name"
+    lpadmin -x "$1"
+    ;;
+  ufw-batch)
+    # several firewall actions in one go (one password): stdin, one action per line, each
+    # checked exactly like a single "ufw" call
+    while read -r -a action || ((${#action[@]})); do
+      if ((${#action[@]})); then bash "$0" ufw "${action[@]}"; fi
+      action=()
+    done
+    ;;
+  user-add)
+    name=${1:-}
+    [[ $name =~ $USER_RE ]] || fail "invalid user name"
+    IFS= read -r real_b64 || true
+    IFS= read -r pw_b64 || true
+    real=$(printf '%s' "$real_b64" | base64 -d)
+    pw=$(printf '%s' "$pw_b64" | base64 -d)
+    [[ $real != *:* && $real != *$'\n'* && -n $pw ]] || fail "invalid name or empty password"
+    useradd -m -s /bin/bash -c "$real" "$name"
+    for g in audio video plugdev netdev bluetooth lpadmin scanner cdrom users; do
+      if getent group "$g" >/dev/null; then usermod -aG "$g" "$name"; fi
+    done
+    printf '%s:%s\n' "$name" "$pw" | chpasswd
+    ;;
+  user-del)
+    name=${1:-}
+    [[ $name =~ $USER_RE ]] || fail "invalid user name"
+    uid=$(id -u "$name")
+    ((uid >= 1000)) || fail "not a person's account"
+    if loginctl show-user "$name" >/dev/null 2>&1; then fail "$name is signed in"; fi
+    userdel -r "$name" 2>/dev/null || userdel "$name"
+    ;;
+  user-admin)
+    name=${1:-}
+    [[ $name =~ $USER_RE ]] || fail "invalid user name"
+    uid=$(id -u "$name")
+    ((uid >= 1000)) || fail "not a person's account"
+    case ${2:-} in
+      on) usermod -aG sudo "$name" ;;
+      off)
+        # never the last administrator
+        admins=$(getent group sudo | cut -d: -f4 | tr ',' '\n' | grep -vx "$name" | grep -c . || true)
+        ((admins > 0)) || fail "the last administrator"
+        gpasswd -d "$name" sudo
+        ;;
+      *) fail "on or off" ;;
+    esac
+    ;;
+  timeshift)
+    command -v timeshift >/dev/null || fail "Timeshift is not installed"
+    case ${1:-} in
+      list) timeshift --list --scripted ;;
+      create)
+        comment=${2:-}
+        [[ $comment =~ ^[A-Za-z0-9\ ._-]{0,60}$ ]] || comment=
+        timeshift --create --scripted --comments "${comment:-LitheOS}" --tags O
+        ;;
+      delete)
+        [[ ${2:-} =~ ^[0-9_-]{10,40}$ ]] || fail "snapshot name"
+        timeshift --delete --snapshot "$2" --scripted
+        ;;
+      restore)
+        [[ ${2:-} =~ ^[0-9_-]{10,40}$ ]] || fail "snapshot name"
+        timeshift --restore --snapshot "$2" --scripted --yes --skip-grub
+        ;;
+      *) fail "list, create, delete or restore" ;;
+    esac
+    ;;
+  sysfs)
+    path=${1:-}
+    value=${2:-}
+    sysfs_ok "$path" || fail "not a file LitheOS may change: $path"
+    [[ $value =~ ^[a-z0-9_]{1,20}$ ]] || fail "bad value"
+    printf '%s' "$value" >"$path"
+    ;;
+  sysctl)
+    [[ ${1:-} == swappiness && ${2:-} =~ ^[0-9]{1,3}$ ]] && ((${2} <= 200)) || fail "sysctl swappiness 0-200"
+    sysctl -q -w "vm.swappiness=$2"
+    ;;
+  update-deploy)
+    # The files LitheOS runs from (/opt/litheos/app) are replaced by a build the user made from
+    # their own checkout. They run as the user, never as root, so this is no way to root; but a
+    # broken copy would leave the desktop unable to start, so everything is checked and staged
+    # first, then swapped in one step (and swapped back if that fails).
+    # Never copied from there: scripts that run as root (this helper, lithe-security): those
+    # come from the ISO, or from scripts/deploy-live.sh run by hand in a terminal.
+    src=${1:-}
+    commit=${2:-}
+    [[ $src == /* && $src =~ ^[A-Za-z0-9_./@+-]+$ && $src != *..* ]] || fail "not a folder I can use: $src"
+    src=$(realpath -e -- "$src") || fail "no such folder: $src"
+    [[ $commit =~ ^([0-9a-f]{7,40}|unknown)$ ]] || fail "bad version"
+    app=$R/opt/litheos/app
+    [[ $src != "$app"* ]] || fail "that is the installed copy"
+    [[ $(stat -c %u -- "$src") == "${SUDO_UID:-$(id -u)}" ]] || fail "the folder must belong to the person asking"
+    if [[ ! -f $src/package.json || ! -f $src/dist-system/main.cjs || ! -f $src/dist-system/preload.cjs || ! -d $src/dist/assets ]]; then
+      fail "no build in $src: run npm run build first"
+    fi
+    grep -q '"name": "litheos"' "$src/package.json" || fail "$src is not LitheOS"
+    [[ -d $R/opt/litheos ]] || fail "LitheOS is not installed here"
+    version=$(grep -m1 -o '"version": *"[^"]*"' "$src/package.json" | sed 's/.*: *"//; s/"$//')
+    [[ $version =~ ^[0-9A-Za-z.+-]{1,30}$ ]] || version=unknown
+    new=$app.new
+    old=$app.old
+    rm -rf "$new" "$old"
+    mkdir -p "$new"
+    echo "Copying the build…"
+    cp -a --no-preserve=ownership -- "$src/package.json" "$src/dist" "$src/dist-system" "$new/"
+    rm -f "$new"/dist-system/*.map
+    # a link in the copy could point anywhere: a build has none
+    if [[ -n $(find "$new" -type l -print -quit) ]]; then
+      rm -rf "$new"
+      fail "the build contains symbolic links"
+    fi
+    printf '{"version":"%s","commit":"%s","date":"%s"}\n' "$version" "$commit" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$new/version.json"
+    if [[ -z $R ]]; then chown -R root:root "$new"; fi
+    chmod -R go-w,a+rX "$new"
+    echo "Switching to the new version…"
+    if [[ -d $app ]]; then mv -- "$app" "$old"; fi
+    if ! mv -- "$new" "$app"; then
+      if [[ -d $old ]]; then mv -- "$old" "$app"; fi
+      fail "could not put the new version in place; the old one is back"
+    fi
+    rm -rf "$old"
+    echo "Done: LitheOS $version ($commit)"
+    ;;
+  *)
+    fail "unknown action: ${verb:-none}"
+    ;;
+esac

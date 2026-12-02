@@ -1,0 +1,10 @@
+[Desktop Entry]
+# Stands in for one of LitheOS's own apps, so xdg-open and default-app choices can name it.
+# LitheOS lists the app itself (system/apps/index.ts); this entry stays hidden.
+Type=Application
+Name=Text Editor
+Icon=accessories-text-editor
+Exec=lithe-ctl app editor %F
+NoDisplay=true
+X-Lithe-App=editor
+MimeType=text/plain;text/markdown;text/x-log;text/csv;text/x-shellscript;application/x-shellscript;text/x-python;application/json;application/xml;text/xml;text/html;text/css;text/javascript;application/javascript;text/x-csrc;text/x-chdr;application/x-desktop;text/x-ini;

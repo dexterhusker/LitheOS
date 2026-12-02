@@ -1,0 +1,13 @@
+# LitheOS system-wide default apps (users override them in Settings > Apps > Default apps,
+# which writes ~/.config/mimeapps.list). Web pages stay with the browser.
+[Default Applications]
+inode/directory=lithe-files.desktop
+text/plain=lithe-editor.desktop
+text/markdown=lithe-editor.desktop
+text/x-log=lithe-editor.desktop
+text/csv=lithe-editor.desktop
+text/x-shellscript=lithe-editor.desktop
+application/x-shellscript=lithe-editor.desktop
+text/x-python=lithe-editor.desktop
+application/json=lithe-editor.desktop
+text/x-ini=lithe-editor.desktop

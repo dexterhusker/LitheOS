@@ -1,0 +1,41 @@
+{
+  "name": "litheos",
+  "version": "0.5.0",
+  "private": true,
+  "description": "LitheOS desktop: shell, apps and system services",
+  "main": "dist-system/main.cjs",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k -n ui,system -c cyan,magenta \"vite\" \"npm:dev:system\"",
+    "dev:system": "node scripts/build-system.mjs && wait-on tcp:5173 && cross-env LITHE_DEV_URL=http://localhost:5173 electron .",
+    "build": "vite build && node scripts/build-system.mjs",
+    "start": "electron .",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
+    "dbus-next": "0.10.2",
+    "fuse.js": "7.4.2",
+    "qrcode": "1.5.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "x11": "4.4.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.3.5",
+    "@types/node": "24.19.4",
+    "@types/qrcode": "1.5.5",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "concurrently": "10.0.7",
+    "cross-env": "10.1.0",
+    "electron": "45.5.0",
+    "esbuild": "0.28.2",
+    "tailwindcss": "4.3.5",
+    "typescript": "5.9.3",
+    "vite": "8.4.0",
+    "wait-on": "9.5.1"
+  }
+}

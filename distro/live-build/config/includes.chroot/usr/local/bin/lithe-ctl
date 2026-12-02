@@ -1,0 +1,42 @@
+#!/bin/sh
+# Talks to the running LitheOS through its control socket (system/services/control).
+# Used by the openbox keybinds in /etc/lithe/openbox/rc.xml.
+#
+#   lithe-ctl launcher        open/close the launcher
+#   lithe-ctl controlcentre   open/close the Control Centre
+#   lithe-ctl calendar        open/close the calendar
+#   lithe-ctl spotlight       open/close the quick search (Super+Space)
+#   lithe-ctl app <id>        start an app (desktop file id, or a LitheOS app like "about")
+
+if [ -n "$XDG_RUNTIME_DIR" ]; then
+  SOCK="$XDG_RUNTIME_DIR/lithe.sock"
+else
+  SOCK="/tmp/lithe-$(id -u).sock"
+fi
+
+if [ $# -eq 0 ]; then
+  sed -n '5,10p' "$0" | sed 's/^# *//'
+  exit 2
+fi
+if [ ! -S "$SOCK" ]; then
+  echo "lithe-ctl: LitheOS is not running ($SOCK missing)" >&2
+  exit 1
+fi
+
+if command -v nc >/dev/null 2>&1; then
+  reply=$(printf '%s\n' "$*" | nc -N -U "$SOCK" 2>/dev/null)
+elif command -v python3 >/dev/null 2>&1; then
+  reply=$(python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1]); s.sendall((" ".join(sys.argv[2:]) + "\n").encode())
+s.shutdown(socket.SHUT_WR); print(s.makefile().read(), end="")' "$SOCK" "$@")
+else
+  echo "lithe-ctl: needs nc (netcat-openbsd) or python3" >&2
+  exit 1
+fi
+
+case "$reply" in
+  ok*) exit 0 ;;
+  *) echo "lithe-ctl: ${reply:-no answer}" >&2; exit 1 ;;
+esac

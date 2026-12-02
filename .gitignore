@@ -1,0 +1,28 @@
+# Dependencies and build outputs
+node_modules/
+dist/
+build/
+out/
+.cache/
+*.tsbuildinfo
+
+# Debian live-build ISO artifacts
+*.iso
+*.img
+*.squashfs
+chroot/
+binary/
+cache/
+.build/
+
+# Local AI models and runtimes
+*.gguf
+*.onnx
+runtime/
+
+# Environment and OS files
+.env
+.env.*
+Thumbs.db
+.DS_Store
+dist-system/ 

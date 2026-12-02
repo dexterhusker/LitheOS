@@ -1,0 +1,10 @@
+[Desktop Entry]
+# Stands in for one of LitheOS's own apps, so xdg-open and default-app choices can name it.
+# LitheOS lists the app itself (system/apps/index.ts); this entry stays hidden.
+Type=Application
+Name=Files
+Icon=system-file-manager
+Exec=lithe-ctl app files %U
+NoDisplay=true
+X-Lithe-App=files
+MimeType=inode/directory;

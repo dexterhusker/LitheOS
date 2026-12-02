@@ -1,0 +1,1807 @@
+#!/bin/bash
+# lithe-security — LitheOS's Security Levels (0-5), run as root. The only program that changes
+# them: Settings runs it through sudo (system/services/security), the installer inside the new
+# system, systemd at every start (lithe-security.service) and apt around package work.
+#
+#   lithe-security apply N            put level N in force now (from Settings)
+#   lithe-security install N          write level N into a system that isn't running (chroot)
+#   lithe-security boot               at start: what only lives until a restart, or waited for one
+#   lithe-security camera on|off      cameras allowed or not (always off at level 5)
+#   lithe-security usb-guard on|off   ask before new USB devices (always on at level 4)
+#   lithe-security usb once|always|block ID    answer for a blocked USB device
+#   lithe-security allow-out add|del SPEC      level 5's outgoing allowlist: "HOST",
+#                                     "HOST PORT/tcp|udp" or "PORT/tcp|udp"; HOST is an
+#                                     address, a network or a domain name
+#   lithe-security refresh-allow      look the allowed domain names up again (timer, network up)
+#   lithe-security unlock MINUTES     levels 3-4: system folders and full sudo for a while
+#   lithe-security relock             end that now
+#   lithe-security apt-pre|apt-post   apt's hooks: make the system writable while it installs
+#   lithe-security iris-custom follow|custom CAPABILITY=allow|ask|block (all eight)
+#                                     "Iris follows security level" on or off, and the user's
+#                                     own Iris permissions; no level change touches them
+#
+# Written for: Debian 13. Every part reports "@@PART id state why", state one of
+#   ok (in force) | off (this level doesn't ask for it) | reboot (after the next start) |
+#   unavailable (this computer lacks something) | failed | later (needs a part of LitheOS that
+#   doesn't exist yet)
+# and the result is kept in /var/lib/lithe/security-status.json (readable by everyone).
+# One part failing never stops the others.
+#
+# Lowering from level 5 is not applied to the running system: only what the next start reads is
+# written, and `boot` applies the rest then.
+#
+# Tests (never as root): LITHE_SEC_TEST_ROOT=/tmp/x puts every file under that folder and
+# writes the system commands to /tmp/x/commands.log instead of running them.
+# LITHE_SEC_TEST_MISSING="ufw auditd" acts as if those weren't installed.
+#
+# No `set -e`: a part that fails is reported, the rest still apply.
+set -uo pipefail
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
+
+fail() {
+  echo "lithe-security: $*" >&2
+  exit 2
+}
+
+R=
+SIM=0
+if [[ -n ${LITHE_SEC_TEST_ROOT:-} && $(id -u) != 0 ]]; then
+  R=$LITHE_SEC_TEST_ROOT
+  SIM=1
+  mkdir -p "$R"
+else
+  [[ $(id -u) == 0 ]] || fail "must run as root"
+fi
+
+LIB=$R/var/lib/lithe
+LEVEL_FILE=$LIB/security-level
+STATUS=$LIB/security-status.json
+D=$LIB/security.d         # what this helper remembers: parts, meta, markers
+EXTRAS=$R/etc/lithe/security
+RUN=$R/run/lithe-security # until the next start: mounts made, the temporary unlock
+SELF=$R/usr/local/sbin/lithe-security
+ADMIN=$R/usr/local/sbin/lithe-admin
+UNIT=$R/etc/systemd/system/lithe-security.service
+APT_HOOK=$R/etc/apt/apt.conf.d/80lithe-security
+SUDOERS=$R/etc/sudoers.d/zz-lithe-security
+SYSCTL=$R/etc/sysctl.d/99-lithe-security.conf
+GRUB=$R/etc/default/grub.d/zz-lithe-security.cfg
+MODPROBE=$R/etc/modprobe.d/99-lithe-lockdown.conf
+AA=$R/etc/apparmor.d
+
+# live: from Settings. boot: from the unit. install: a system that isn't running.
+MODE=live
+
+# ------------------------------------------------------------------ helpers
+
+# a command that changes the running system or the services
+sys() {
+  if ((SIM)); then
+    echo "$*" >>"$R/commands.log"
+    return 0
+  fi
+  "$@"
+}
+quiet() { sys "$@" >/dev/null 2>&1; }
+
+# the running kernel may be touched (never while installing into /target)
+running() { [[ $MODE != install ]]; }
+
+have() {
+  if ((SIM)); then
+    [[ " ${LITHE_SEC_TEST_MISSING:-} " != *" $1 "* ]]
+    return
+  fi
+  command -v "$1" >/dev/null 2>&1
+}
+
+# the live USB (nothing there survives a restart, and its user must keep full sudo)
+is_live() { [[ $MODE != install && -d $R/run/live/medium ]]; }
+
+# writes stdin to a file in one step (mode 644 unless given)
+put() {
+  local file=$1 mode=${2:-644} tmp
+  mkdir -p "$(dirname "$file")" || return 1
+  tmp=$(mktemp "$file.XXXXXX") || return 1
+  cat >"$tmp" && chmod "$mode" "$tmp" && mv "$tmp" "$file"
+}
+
+mark() { mkdir -p "$D" && : >"$D/$1"; }
+marked() { [[ -e $D/$1 ]]; }
+unmark() { rm -f "$D/$1"; }
+
+meta_get() {
+  if [[ -f $D/meta ]]; then sed -n "s/^$1=//p" "$D/meta" | tail -1; fi
+}
+meta_set() {
+  mkdir -p "$D"
+  touch "$D/meta"
+  sed -i "/^$1=/d" "$D/meta"
+  echo "$1=$2" >>"$D/meta"
+}
+
+PARTS_FILE=$D/parts
+# part ID STATE [WHY]: remembered (replacing the part's last report) and printed
+part() {
+  mkdir -p "$D"
+  touch "$PARTS_FILE"
+  sed -i "/^$1 /d" "$PARTS_FILE"
+  echo "$1 $2 ${3:-}" >>"$PARTS_FILE"
+  echo "@@PART $1 $2 ${3:-}"
+}
+
+boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo none; }
+
+# inside a chroot (the installer's /target) rather than the running system
+in_chroot() {
+  local init
+  # when that can't be told, the answer is no
+  init=$(stat -c %d:%i /proc/1/root/. 2>/dev/null) || return 1
+  [[ $(stat -c %d:%i /) != "$init" ]]
+}
+
+# Whether a change waiting for a restart has had none since it was asked for. Otherwise
+# "boot", which sudo allows like every verb, would end level 5 without restarting. (Test
+# mode has no restarts: LITHE_SEC_TEST_SAME_BOOT=1 acts as if there had been none.)
+still_same_boot() {
+  [[ -n $(meta_get pending) && $(meta_get pendingBoot) == "$(boot_id)" ]] || return 1
+  ((!SIM)) || [[ -n ${LITHE_SEC_TEST_SAME_BOOT:-} ]]
+}
+
+# svc_on / svc_off UNIT: enabled (and started now when the system runs)
+NOBLOCK=()
+unit_exists() {
+  if ((SIM)); then return 0; fi
+  [[ -f /etc/systemd/system/$1 || -f /usr/lib/systemd/system/$1 || -f /lib/systemd/system/$1 ]]
+}
+svc_on() {
+  quiet systemctl enable "$1" || return 1
+  if running; then quiet systemctl start "${NOBLOCK[@]}" "$1" || return 1; fi
+  return 0
+}
+svc_off() {
+  quiet systemctl disable "$1" || return 1
+  if running; then quiet systemctl stop "${NOBLOCK[@]}" "$1" || true; fi
+  return 0
+}
+
+unlocked() {
+  local until
+  until=$(cat "$RUN/unlock-until" 2>/dev/null || echo 0)
+  [[ $until =~ ^[0-9]+$ ]] && ((until > $(date +%s)))
+}
+
+camera_allowed() { [[ $(cat "$EXTRAS/camera" 2>/dev/null) != off ]]; }
+usb_asked() { [[ $(cat "$EXTRAS/usbguard" 2>/dev/null) == on ]]; }
+allow_list() {
+  if [[ -f $EXTRAS/allow-out ]]; then cat "$EXTRAS/allow-out"; fi
+}
+
+# An allowlist entry: "HOST", "HOST PORT/proto" or "PORT/proto", where HOST is an IPv4 or IPv6
+# address (or network) or a domain name. A domain's last label starts with a letter and it has
+# no ":", so it can't be read as an address ("cafe.be" is a name).
+IPV4_RE='([0-9]{1,3}\.){3}[0-9]{1,3}'
+IPV6_RE='[0-9a-fA-F]{0,4}:[0-9a-fA-F:.]{1,43}'
+NAME_RE='([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+([A-Za-z]{2,63}|[Xx][Nn]--[A-Za-z0-9-]{2,59})'
+PORT_RE='[0-9]{1,5}/(tcp|udp)'
+SPEC_RE="^((${IPV4_RE}(/[0-9]{1,2})?|${IPV6_RE}(/[0-9]{1,3})?|${NAME_RE})( ${PORT_RE})?|${PORT_RE})\$"
+MAX_ALLOWED=40
+
+# the entry's domain name, if it has one
+spec_name() {
+  local host=${1%% *}
+  if [[ $host =~ ^${NAME_RE}$ ]] && ((${#host} <= 253)); then echo "$host"; fi
+}
+allowed_names() {
+  local spec
+  while IFS= read -r spec; do
+    if [[ $spec =~ $SPEC_RE && -n $(spec_name "$spec") ]]; then echo "$spec"; fi
+  done < <(allow_list)
+}
+
+# ------------------------------------------------------------------ sudo and polkit
+
+visudo_check() {
+  local bin=visudo
+  if ((SIM)) && ! command -v visudo >/dev/null 2>&1; then bin=/usr/sbin/visudo; fi
+  "$bin" -cf "$1" >/dev/null 2>&1
+}
+
+# stdin becomes LitheOS's sudoers file. A broken sudoers file would take sudo away
+# altogether: only a checked one goes in, and on failure there is none (Debian's own rules).
+put_sudoers() {
+  local tmp=$D/sudoers.new
+  mkdir -p "$D" "$(dirname "$SUDOERS")"
+  cat >"$tmp"
+  if visudo_check "$tmp" && chmod 440 "$tmp" && mv -f "$tmp" "$SUDOERS"; then return 0; fi
+  rm -f "$tmp" "$SUDOERS"
+  return 1
+}
+
+# Level 0's "no password" ends the moment another level is asked for, not when that level's
+# other parts are done (or if one of them hangs).
+drop_nopasswd() {
+  if [[ -f $SUDOERS ]] && grep -q NOPASSWD "$SUDOERS"; then rm -f "$SUDOERS"; fi
+}
+
+sudo_part() {
+  local level=$1
+  if is_live; then
+    rm -f "$SUDOERS"
+    part sudo off live
+    return
+  fi
+  if ((level == 0)); then
+    if ! have visudo; then
+      rm -f "$SUDOERS"
+      part sudo unavailable no-package
+    elif put_sudoers <<'EOF'; then
+# Written by lithe-security (security level 0, Unrestricted): no password for sudo.
+%sudo ALL=(ALL:ALL) NOPASSWD: ALL
+EOF
+      part sudo ok nopasswd
+    else
+      part sudo failed
+    fi
+    return
+  fi
+  if ((level < 3)); then
+    rm -f "$SUDOERS"
+    part sudo ok full
+    return
+  fi
+  if unlocked && ((level < 5)); then
+    rm -f "$SUDOERS"
+    part sudo off unlocked
+    return
+  fi
+  # Restricting sudo to LitheOS's helpers needs those helpers where only root can change them,
+  # recent enough to do what Settings then asks of them. Without that: no restriction, rather
+  # than a computer nobody can administer.
+  if [[ ! -x $SELF || ! -x $ADMIN ]] || ! grep -q '^  timezone)' "$ADMIN"; then
+    rm -f "$SUDOERS"
+    part sudo unavailable old-tools
+    return
+  fi
+  if ! have visudo; then
+    part sudo unavailable no-package
+    return
+  fi
+  if {
+    echo "# Written by lithe-security (security level $level). Later rules win: administrators"
+    echo "# keep only LitheOS's own helpers (Settings, and changing the level back)."
+    if ((level == 4)); then echo 'Defaults:%sudo timestamp_timeout=0'; fi
+    echo '%sudo ALL=(ALL:ALL) !ALL'
+    if ((level == 5)); then
+      echo '%sudo ALL=(root) /usr/local/sbin/lithe-security'
+    else
+      echo '%sudo ALL=(root) /usr/local/sbin/lithe-security, /usr/local/sbin/lithe-admin'
+    fi
+  } | put_sudoers; then
+    part sudo ok restricted
+  else
+    part sudo failed
+  fi
+}
+
+root_part() {
+  if quiet passwd -l root; then part root ok; else part root failed; fi
+}
+
+# Level 3: everyday actions without a password (LitheOS has no polkit password agent).
+polkit_part() {
+  local file=$R/etc/polkit-1/rules.d/10-lithe-security.rules
+  if (($1 != 3)); then
+    rm -f "$file"
+    part polkit off
+    return
+  fi
+  if put "$file" <<'EOF'; then
+// Written by lithe-security (level 3, Protected): safe everyday actions for the person at
+// this computer.
+polkit.addRule(function(action, subject) {
+    var safeActions = [
+        "org.freedesktop.NetworkManager.settings.modify.system",
+        "org.freedesktop.Flatpak.app-install",
+        "org.freedesktop.Flatpak.runtime-install",
+        "org.freedesktop.Flatpak.app-update",
+        "org.freedesktop.Flatpak.runtime-update",
+        "org.freedesktop.login1.reboot",
+        "org.freedesktop.login1.power-off"
+    ];
+    if (subject.local && subject.active && subject.isInGroup("sudo") && safeActions.indexOf(action.id) !== -1) {
+        return polkit.Result.YES;
+    }
+});
+EOF
+    part polkit ok
+  else
+    part polkit failed
+  fi
+}
+
+# ------------------------------------------------------------------ kernel settings
+
+sysctl_values() {
+  local level=$1 kptr dmesg ptrace jit fifos rp redirects
+  case $level in
+    0) kptr=0 dmesg=0 ptrace=0 ;;
+    1) kptr=1 dmesg=0 ptrace=1 ;;
+    2) kptr=1 dmesg=1 ptrace=1 ;;
+    3 | 4) kptr=2 dmesg=1 ptrace=2 ;;
+    *) kptr=2 dmesg=1 ptrace=3 ;;
+  esac
+  if ((level >= 2)); then jit=2 fifos=2 rp=1 redirects=0; else jit=1 fifos=1 rp=2 redirects=1; fi
+  # unprivileged_bpf_disabled=2, not 1: 1 can't be undone until a restart
+  cat <<EOF
+kernel.randomize_va_space = 2
+kernel.kptr_restrict = $kptr
+kernel.dmesg_restrict = $dmesg
+kernel.yama.ptrace_scope = $ptrace
+kernel.unprivileged_bpf_disabled = 2
+net.core.bpf_jit_harden = $jit
+fs.protected_symlinks = 1
+fs.protected_hardlinks = 1
+fs.protected_fifos = $fifos
+fs.protected_regular = 2
+net.ipv4.tcp_syncookies = 1
+net.ipv4.conf.all.rp_filter = $rp
+net.ipv4.conf.default.rp_filter = $rp
+net.ipv4.conf.all.accept_redirects = $redirects
+net.ipv6.conf.all.accept_redirects = $redirects
+net.ipv4.conf.all.send_redirects = $redirects
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+EOF
+  if ((level == 5)); then
+    echo 'fs.suid_dumpable = 0'
+    echo 'kernel.core_pattern = |/bin/false'
+  fi
+}
+
+write_sysctl() {
+  {
+    echo "# Written by lithe-security (security level $1)"
+    sysctl_values "$1"
+  } | put "$SYSCTL"
+}
+
+sysctl_part() {
+  local level=$1 key value waits=0 bad=0
+  write_sysctl "$level" || {
+    part sysctl failed
+    return
+  }
+  if ! running; then
+    part sysctl reboot first-start
+    return
+  fi
+  while IFS= read -r line; do
+    key=${line%% = *}
+    value=${line#* = }
+    if ((!SIM)) && [[ ! -e /proc/sys/${key//.//} ]]; then continue; fi
+    if ! quiet sysctl -q -w "$key=$value"; then
+      # the kernel refuses to lower ptrace_scope 3 until it restarts
+      if [[ $key == kernel.yama.ptrace_scope ]]; then waits=1; else bad=1; fi
+    fi
+  done < <(sysctl_values "$level")
+  if ((bad)); then
+    part sysctl failed
+  elif ((waits)); then
+    part sysctl reboot kernel-lock
+  else
+    part sysctl ok
+  fi
+}
+
+coredump_part() {
+  local limits=$R/etc/security/limits.d/99-lithe-nocore.conf conf=$R/etc/systemd/coredump.conf.d/lithe.conf
+  if (($1 < 5)); then
+    rm -f "$limits" "$conf"
+    part coredumps off
+    return
+  fi
+  if printf '# Written by lithe-security (level 5)\n* hard core 0\n* soft core 0\n' | put "$limits" &&
+    printf '# Written by lithe-security (level 5)\n[Coredump]\nStorage=none\nProcessSizeMax=0\n' | put "$conf"; then
+    part coredumps ok
+  else
+    part coredumps failed
+  fi
+}
+
+# ------------------------------------------------------------------ firewall (ufw)
+
+ufw_run() { quiet ufw "$@"; }
+
+# "ufw allow|delete allow" for one allowlist entry
+allow_rule() {
+  local spec=$1 verb=(allow)
+  if [[ ${2:-} == delete ]]; then verb=(--force delete allow); fi
+  if [[ $spec =~ ^[0-9]+/(tcp|udp)$ ]]; then
+    ufw_run "${verb[@]}" out "$spec"
+  elif [[ $spec == *\ * ]]; then
+    local ip=${spec%% *} port=${spec##* }
+    ufw_run "${verb[@]}" out to "$ip" port "${port%/*}" proto "${port#*/}"
+  else
+    ufw_run "${verb[@]}" out to "$spec"
+  fi
+}
+
+# ------------------------------------------------------------------ level 5's domain names
+#
+# The firewall knows only addresses, so each allowed name is looked up (A and AAAA) and its
+# addresses are allowed. $NAMES_FILE remembers the rules made that way: "IP PORT PROTO ENTRY"
+# ("-" for any port; ENTRY "@dns" for the look-ups themselves). A name can only be used if it
+# can be looked up, so while there is one, DNS is let out too: only over TLS and only to the
+# level's own servers (the ones network_parts sets), never to whatever the network suggests,
+# which a user's own program could change.
+
+NAMES_FILE=$D/allow-names
+NAMES_RESULT=ok
+DNS_SERVERS=(9.9.9.9 149.112.112.112)
+
+# of the addresses on stdin, those that make sense as an outgoing rule
+usable_addresses() {
+  grep -E "^(${IPV4_RE}|${IPV6_RE})\$" |
+    grep -vE '^(0\.|127\.|169\.254\.|22[4-9]\.|23[0-9]\.|255\.)|^::1?$|^::[Ff]{4}:|^[Ff][Ee][89AaBb]|^[Ff][Ff]'
+}
+
+resolve_name() {
+  {
+    if ((SIM)); then
+      # tests: $R/dns has "name address" lines; without it every name but *.invalid exists
+      if [[ -f $R/dns ]]; then
+        awk -v n="$1" '$1 == n {print $2}' "$R/dns"
+      elif [[ $1 != *.invalid ]]; then
+        printf '192.0.2.10\n2001:db8::10\n'
+      fi
+    else
+      {
+        timeout 5 getent ahostsv4 "$1"
+        timeout 5 getent ahostsv6 "$1"
+      } | awk '{print $1}'
+    fi
+  } | usable_addresses | sort -u | head -n 32
+}
+
+# name_rule allow|delete IP PORT PROTO
+name_rule() {
+  local verb=(allow)
+  if [[ $1 == delete ]]; then verb=(--force delete allow); fi
+  if [[ $3 == - ]]; then
+    ufw_run "${verb[@]}" out to "$2"
+  else
+    ufw_run "${verb[@]}" out to "$2" port "$3" proto "$4"
+  fi
+}
+
+# the rules the list's own addresses stand for (never removed on a name's behalf)
+manual_keys() {
+  local spec port
+  while IFS= read -r spec; do
+    [[ $spec =~ $SPEC_RE && -z $(spec_name "$spec") && ! $spec =~ ^${PORT_RE}$ ]] || continue
+    if [[ $spec == *\ * ]]; then
+      port=${spec##* }
+      echo "${spec%% *} ${port%/*} ${port#*/}"
+    else
+      echo "$spec - -"
+    fi
+  done < <(allow_list)
+}
+
+rule_keys() { awk 'NF >= 3 {print $1" "$2" "$3}' | sort -u; }
+
+# sync_names FORCE: makes the firewall's rules match what the names resolve to now. With FORCE
+# every rule is added again (ufw skips the ones it has). NAMES_RESULT: ok, unresolved,
+# no-resolved or failed.
+sync_names() {
+  local force=$1 old new='' entries entry name port suffix addrs addr kept key server started=$SECONDS
+  local old_keys new_keys keep_keys
+  NAMES_RESULT=ok
+  old=$(cat "$NAMES_FILE" 2>/dev/null || true)
+  old_keys=$(rule_keys <<<"$old")
+  entries=$(allowed_names)
+  if [[ -n $entries ]] && ! marked dns; then
+    NAMES_RESULT=no-resolved
+    entries=
+  fi
+  if [[ -n $entries ]]; then
+    # the way to look names up comes first: without it nothing below resolves
+    for server in "${DNS_SERVERS[@]}"; do
+      new+="$server 853 tcp @dns"$'\n'
+      if ((force)) || ! grep -qxF "$server 853 tcp" <<<"$old_keys"; then
+        name_rule allow "$server" 853 tcp || NAMES_RESULT=failed
+      fi
+    done
+    while IFS= read -r entry; do
+      name=$(spec_name "$entry")
+      suffix='- -'
+      if [[ $entry == *\ * ]]; then
+        port=${entry##* }
+        suffix="${port%/*} ${port#*/}"
+      fi
+      addrs=
+      # never more than a minute in all (no network: every look-up waits for its time-out)
+      if ((SECONDS - started < 60)); then addrs=$(resolve_name "$name"); fi
+      if [[ -z $addrs ]]; then
+        # a look-up that fails keeps the last addresses
+        kept=$(awk -v e="$entry" '{ if (substr($0, length($1" "$2" "$3) + 2) == e) print }' <<<"$old")
+        if [[ -n $kept ]]; then
+          new+="$kept"$'\n'
+        elif [[ $NAMES_RESULT == ok ]]; then
+          NAMES_RESULT=unresolved
+        fi
+        continue
+      fi
+      while IFS= read -r addr; do
+        new+="$addr $suffix $entry"$'\n'
+        if ((force)) || ! grep -qxF "$addr $suffix" <<<"$old_keys"; then
+          name_rule allow "$addr" ${suffix% *} ${suffix#* } || NAMES_RESULT=failed
+        fi
+      done <<<"$addrs"
+    done <<<"$entries"
+  fi
+  # then out with what no entry wants any more
+  new_keys=$(rule_keys <<<"$new")
+  keep_keys=$(manual_keys)
+  while IFS= read -r key; do
+    [[ -n $key ]] || continue
+    if grep -qxF "$key" <<<"$new_keys" || grep -qxF "$key" <<<"$keep_keys"; then continue; fi
+    # shellcheck disable=SC2086
+    name_rule delete $key || true
+  done <<<"$old_keys"
+  if [[ -n $new ]]; then
+    printf '%s' "$new" | put "$NAMES_FILE" || NAMES_RESULT=failed
+  else
+    rm -f "$NAMES_FILE"
+  fi
+}
+
+# The look-ups are repeated while level 5 allows names. A timer because nothing announces that
+# a name's addresses changed; and at once when the network comes up (nothing resolves before
+# that, at start above all).
+resolve_watch() {
+  local service=$R/etc/systemd/system/lithe-security-resolve.service
+  local timer=$R/etc/systemd/system/lithe-security-resolve.timer
+  local dispatcher=$R/etc/NetworkManager/dispatcher.d/90-lithe-security
+  if [[ $1 == off ]]; then
+    [[ -f $timer || -f $dispatcher ]] || return 0
+    svc_off lithe-security-resolve.timer || true
+    rm -f "$service" "$timer" "$dispatcher"
+    if running; then quiet systemctl daemon-reload || true; fi
+    return 0
+  fi
+  put "$service" <<'EOF' || return 1
+# Written by lithe-security (level 5 with allowed domain names)
+[Unit]
+Description=LitheOS: the addresses of level 5's allowed domain names
+After=NetworkManager.service systemd-resolved.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/lithe-security refresh-allow
+EOF
+  put "$timer" <<'EOF' || return 1
+# Written by lithe-security. Nothing announces that a name's addresses changed.
+[Unit]
+Description=LitheOS: look level 5's allowed domain names up again
+
+[Timer]
+OnActiveSec=30s
+OnUnitActiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
+EOF
+  put "$dispatcher" 755 <<'EOF' || return 1
+#!/bin/sh
+# Written by lithe-security: the network changed, so look the allowed names up again
+case "$2" in
+  up | dhcp4-change | dhcp6-change | connectivity-change) systemctl start --no-block lithe-security-resolve.service ;;
+esac
+exit 0
+EOF
+  if running; then quiet systemctl daemon-reload || true; fi
+  svc_on lithe-security-resolve.timer
+}
+
+report_names() {
+  if [[ -z $(allowed_names) ]]; then
+    part allowlist off
+    return
+  fi
+  case $NAMES_RESULT in
+    ok) part allowlist ok resolved ;;
+    waiting) part allowlist unavailable waiting-network ;;
+    failed) part allowlist failed ;;
+    *) part allowlist unavailable "$NAMES_RESULT" ;;
+  esac
+}
+
+# after the firewall and the level's DNS are set
+names_part() {
+  local level=$1
+  NAMES_RESULT=ok
+  if ((level != 5)) || ! have ufw; then
+    rm -f "$NAMES_FILE"
+    resolve_watch off
+    part allowlist off
+    return
+  fi
+  if [[ -z $(allowed_names) ]]; then
+    if running && [[ -f $NAMES_FILE ]]; then sync_names 0; fi
+    resolve_watch off
+    part allowlist off
+    return
+  fi
+  resolve_watch on || NAMES_RESULT=failed
+  if [[ $MODE == live ]]; then
+    sync_names 0
+  elif [[ $NAMES_RESULT == ok ]]; then
+    # installing, or starting: no network yet, and the start must not wait for one
+    NAMES_RESULT=waiting
+  fi
+  report_names
+}
+
+ufw_enabled_in_file() {
+  mkdir -p "$R/etc/ufw"
+  if [[ -f $R/etc/ufw/ufw.conf ]] && grep -q '^ENABLED=' "$R/etc/ufw/ufw.conf"; then
+    sed -i "s/^ENABLED=.*/ENABLED=$1/" "$R/etc/ufw/ufw.conf"
+  else
+    echo "ENABLED=$1" >>"$R/etc/ufw/ufw.conf"
+  fi
+}
+
+# firewall_part LEVEL APPLY: with APPLY=0 (an ordinary start) the rules are left as they are,
+# with whatever was added in Settings → Network → Firewall since the level was chosen
+firewall_part() {
+  local level=$1 apply=$2 bad=0 net spec outgoing=allow why
+  if ! have ufw; then
+    part firewall unavailable no-package
+    return
+  fi
+  case $level in
+    0) why=open ;;
+    1) why=lan ;;
+    5) why=lockdown ;;
+    *) why=strict ;;
+  esac
+  if ((!apply)); then
+    if ((level == 0)); then part firewall off "$why"; else part firewall ok "$why"; fi
+    return
+  fi
+  if ((level == 0)); then
+    # while installing only the file changes: `ufw disable` would flush the live kernel's rules
+    if running; then ufw_run disable || bad=1; else ufw_enabled_in_file no; fi
+    if ((bad)); then part firewall failed; else part firewall off "$why"; fi
+    return
+  fi
+  if running; then ufw_run --force reset || bad=1; fi
+  rm -f "$D/allow-names" # the reset took those rules with it
+  if ((level == 5)); then outgoing=deny; fi
+  ufw_run default deny incoming || bad=1
+  ufw_run default "$outgoing" outgoing || bad=1
+  if ((level == 1)); then
+    # games and VR on the home network only
+    for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+      # Steam Remote Play
+      ufw_run allow from "$net" to any port 27031:27036 proto udp || bad=1
+      ufw_run allow from "$net" to any port 27036:27037 proto tcp || bad=1
+      # Sunshine / Moonlight
+      ufw_run allow from "$net" to any port 47984:48010 proto tcp || bad=1
+      ufw_run allow from "$net" to any port 47984:48010 proto udp || bad=1
+      # WiVRn
+      ufw_run allow from "$net" to any port 9757 proto tcp || bad=1
+      ufw_run allow from "$net" to any port 9757 proto udp || bad=1
+      # KDE Connect
+      ufw_run allow from "$net" to any port 1714:1764 proto tcp || bad=1
+      ufw_run allow from "$net" to any port 1714:1764 proto udp || bad=1
+      # mDNS
+      ufw_run allow from "$net" to any port 5353 proto udp || bad=1
+    done
+  fi
+  if ((level == 5)); then
+    ufw_run allow out 67/udp || bad=1 # renewing the network address (DHCP)
+    while IFS= read -r spec; do
+      # (domain names: names_part, once they can be looked up)
+      if [[ $spec =~ $SPEC_RE && -z $(spec_name "$spec") ]]; then allow_rule "$spec" || bad=1; fi
+    done < <(allow_list)
+  fi
+  if running; then
+    ufw_run --force enable || bad=1
+  else
+    ufw_enabled_in_file yes
+  fi
+  quiet systemctl enable ufw.service || bad=1
+  if ((bad)); then part firewall failed; else part firewall ok "$why"; fi
+}
+
+# ------------------------------------------------------------------ AppArmor
+
+# LitheOS's Firefox profile: everything allowed, except reading your keys (and from level 3
+# your password stores). Programs Firefox starts inherit it.
+firefox_profile() {
+  cat <<'EOF'
+# Written by lithe-security. Local additions: /etc/apparmor.d/local/lithe-firefox
+abi <abi/4.0>,
+include <tunables/global>
+
+profile lithe-firefox /usr/lib/{firefox-esr/firefox-esr,firefox/firefox} flags=(attach_disconnected,mediate_deleted) {
+  capability,
+  network,
+  dbus,
+  signal,
+  ptrace,
+  unix,
+  mount,
+  remount,
+  umount,
+  pivot_root,
+  userns,
+  io_uring,
+  mqueue,
+  change_profile,
+  /{,**} rwlkm,
+  /** ix,
+
+  deny @{HOME}/.ssh/{,**} rwlkm,
+  deny @{HOME}/.gnupg/{,**} rwlkm,
+EOF
+  if (($1 >= 3)); then
+    cat <<'EOF'
+  deny @{HOME}/.password-store/{,**} rwlkm,
+  deny @{HOME}/.local/share/keyrings/{,**} rwlkm,
+  deny @{HOME}/.config/{keepassxc,KeePass,Bitwarden,1Password}/{,**} rwlkm,
+  deny @{HOME}/**.{kdb,kdbx} rwlkm,
+EOF
+  fi
+  cat <<'EOF'
+
+  include if exists <local/lithe-firefox>
+}
+EOF
+}
+
+# Debian's own profiles that really confine something. Its "unconfined" placeholders (76 of
+# them) have no rules: enforcing one would take everything away from that program.
+standard_profiles() {
+  local f
+  for f in "$AA"/*; do
+    [[ -f $f ]] || continue
+    case ${f##*/} in
+      lithe-* | *.dpkg-* | *~) continue ;;
+    esac
+    [[ -e $AA/disable/${f##*/} ]] && continue
+    grep -qE 'flags=\([^)]*(unconfined|complain)' "$f" && continue
+    grep -qE '(^profile |^/[^ ]+.*\{)' "$f" || continue
+    echo "$f"
+  done
+}
+
+# aa_load FILE MODE(enforce|complain) OURS: the link makes it so at every start too
+aa_load() {
+  local file=$1 mode=$2 ours=$3 name=${1##*/} link
+  link=$AA/force-complain/$name
+  if [[ $mode == complain ]]; then
+    if [[ ! -e $link && ! -L $link ]]; then
+      mkdir -p "$AA/force-complain"
+      ln -s "../$name" "$link" || return 1
+      mkdir -p "$D" && echo "$name" >>"$D/aa-complained"
+    fi
+    if running; then quiet apparmor_parser -r -T -C "$file" || return 1; fi
+  else
+    # only links this helper made are removed (Debian or the user may complain a profile too)
+    if ((ours)) || grep -qxF "$name" "$D/aa-complained" 2>/dev/null; then
+      rm -f "$link"
+      if [[ -f $D/aa-complained ]]; then sed -i "/^$name\$/d" "$D/aa-complained"; fi
+    fi
+    if running; then quiet apparmor_parser -r -T "$file" || return 1; fi
+  fi
+  return 0
+}
+
+apparmor_part() {
+  local level=$1 bad=0 mode=enforce standard=enforce f
+  if ! have apparmor_parser; then
+    part apparmor unavailable no-package
+    return
+  fi
+  if running && ((!SIM)) && [[ ! -d /sys/kernel/security/apparmor ]]; then
+    part apparmor unavailable no-kernel
+    return
+  fi
+  if ((level == 0)); then mode=complain; fi
+  if ((level <= 1)); then standard=complain; fi
+  firefox_profile "$level" | put "$AA/lithe-firefox" || bad=1
+  # Debian's placeholder for Firefox would attach to the same program: set aside
+  if [[ -f $AA/firefox && ! -e $AA/disable/firefox ]]; then
+    mkdir -p "$AA/disable"
+    ln -s ../firefox "$AA/disable/firefox" || bad=1
+    if running; then quiet apparmor_parser -R "$AA/firefox" || true; fi
+  fi
+  aa_load "$AA/lithe-firefox" "$mode" 1 || bad=1
+  while IFS= read -r f; do
+    aa_load "$f" "$standard" 0 || bad=1
+  done < <(standard_profiles)
+  quiet systemctl enable apparmor.service || bad=1
+  if ((bad)); then
+    part apparmor failed
+  elif ((level == 0)); then
+    part apparmor off log-only
+  elif ((level == 1)); then
+    part apparmor ok browser
+  elif ((level == 2)); then
+    part apparmor ok standard
+  else
+    part apparmor ok vaults
+  fi
+}
+
+# ------------------------------------------------------------------ automatic updates, audit
+
+updates_part() {
+  local file=$R/etc/apt/apt.conf.d/53lithe-security-updates bad=0 t
+  if (($1 < 2)); then
+    rm -f "$file"
+    part updates off user-choice
+    return
+  fi
+  if ! have unattended-upgrade; then
+    rm -f "$file"
+    part updates unavailable no-package
+    return
+  fi
+  put "$file" <<'EOF' || bad=1
+// Written by lithe-security (level 2 and up): security fixes install by themselves, from
+// Debian-Security only.
+#clear Unattended-Upgrade::Origins-Pattern;
+Unattended-Upgrade::Origins-Pattern {
+        "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
+};
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+  for t in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service; do
+    if unit_exists "$t"; then svc_on "$t" || bad=1; fi
+  done
+  if ((bad)); then part updates failed; else part updates ok; fi
+}
+
+audit_part() {
+  local rules=$R/etc/audit/rules.d/60-lithe.rules bad=0
+  if (($1 < 4)); then
+    rm -f "$rules"
+    if marked audit; then
+      quiet systemctl disable auditd.service || true
+      # auditd refuses `systemctl stop`: its rules are emptied now, it stays off from next start
+      if running; then quiet augenrules --load || true; fi
+      unmark audit
+    fi
+    part audit off
+    return
+  fi
+  if ! have auditctl; then
+    part audit unavailable no-package
+    return
+  fi
+  put "$rules" 640 <<'EOF' || bad=1
+# Written by lithe-security (level 4 and up)
+-w /etc/passwd -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/group -p wa -k identity
+-w /etc/sudoers -p wa -k sudo
+-w /etc/sudoers.d/ -p wa -k sudo
+-w /etc/lithe/ -p wa -k lithe
+-w /etc/modprobe.d/ -p wa -k modules
+-w /etc/systemd/system/ -p wa -k units
+-w /var/lib/lithe/ -p wa -k lithe
+-a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k modules
+-a always,exit -F arch=b64 -S execve -F euid=0 -F auid>=1000 -F auid!=unset -k root-commands
+-a always,exit -F arch=b64 -S mount,umount2 -F auid>=1000 -F auid!=unset -k mounts
+EOF
+  mark audit
+  svc_on auditd.service || bad=1
+  if running; then quiet augenrules --load || bad=1; fi
+  if ((bad)); then part audit failed; else part audit ok; fi
+}
+
+# ------------------------------------------------------------------ network
+
+network_parts() {
+  local level=$1 nm=$R/etc/NetworkManager/conf.d/99-lithe-security.conf
+  local dot=$R/etc/systemd/resolved.conf.d/zz-lithe-security.conf resolv=$R/etc/resolv.conf
+  local stub=/run/systemd/resolve/stub-resolv.conf bad=0
+
+  if ((level < 4)); then
+    if [[ -f $nm ]]; then
+      rm -f "$nm"
+      if running; then quiet nmcli general reload || true; fi
+    fi
+    part mac off
+  elif printf '%s\n' '# Written by lithe-security (level 4 and up): a random Wi-Fi hardware address' \
+    '[device]' 'wifi.scan-rand-mac-address=yes' '[connection]' 'wifi.cloned-mac-address=random' | put "$nm"; then
+    if running; then quiet nmcli general reload || true; fi
+    part mac ok
+  else
+    part mac failed
+  fi
+
+  if ((level < 4)); then
+    if marked dns; then
+      rm -f "$dot"
+      if marked dns-enabled-resolved; then
+        svc_off systemd-resolved.service || true
+        if [[ -e $D/resolv.conf.saved || -L $D/resolv.conf.saved ]]; then
+          rm -f "$resolv"
+          cp -P "$D/resolv.conf.saved" "$resolv"
+        fi
+        rm -f "$D/resolv.conf.saved"
+        unmark dns-enabled-resolved
+        # NetworkManager writes resolv.conf again: the saved copy may be empty or stale
+        if running; then quiet nmcli general reload || true; fi
+      elif running; then
+        quiet systemctl try-restart "${NOBLOCK[@]}" systemd-resolved.service || true
+      fi
+      unmark dns
+    fi
+    part dns off
+    return
+  fi
+  # (not on PATH: systemd keeps it in its own folder)
+  if { ((SIM)) && ! have systemd-resolved; } || { ((!SIM)) && [[ ! -x /usr/lib/systemd/systemd-resolved ]]; }; then
+    part dns unavailable no-resolved
+    return
+  fi
+  put "$dot" <<'EOF' || bad=1
+# Written by lithe-security (level 4 and up): DNS only over TLS (Quad9)
+[Resolve]
+DNS=9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net
+Domains=~.
+DNSOverTLS=yes
+EOF
+  mkdir -p "$D"
+  if ! marked dns; then
+    if ((SIM)) || ! systemctl is-enabled -q systemd-resolved.service 2>/dev/null; then
+      mark dns-enabled-resolved
+      if [[ -e $resolv || -L $resolv ]]; then cp -P "$resolv" "$D/resolv.conf.saved"; fi
+    fi
+    mark dns
+  fi
+  ln -sfn "$stub" "$resolv" || bad=1
+  svc_on systemd-resolved.service || bad=1
+  if running; then
+    quiet systemctl try-restart "${NOBLOCK[@]}" systemd-resolved.service || bad=1
+    # NetworkManager sees the new resolv.conf and hands its DNS to systemd-resolved
+    quiet nmcli general reload || true
+  fi
+  if ((bad)); then part dns failed; else part dns ok; fi
+}
+
+# Levels 3-5: no announcing or searching on the local network
+discovery_part() {
+  local level=$1 u bad=0
+  if ((level >= 3)); then
+    for u in avahi-daemon.socket avahi-daemon.service cups-browsed.service; do
+      unit_exists "$u" || continue
+      if ((SIM)) || systemctl is-enabled -q "$u" 2>/dev/null; then
+        mkdir -p "$D"
+        grep -qxF "$u" "$D/discovery-off" 2>/dev/null || echo "$u" >>"$D/discovery-off"
+        svc_off "$u" || bad=1
+      fi
+    done
+    if ((bad)); then part discovery failed; else part discovery ok; fi
+    return
+  fi
+  if [[ -f $D/discovery-off ]]; then
+    while IFS= read -r u; do
+      if [[ -n $u ]]; then svc_on "$u" || true; fi
+    done <"$D/discovery-off"
+    rm -f "$D/discovery-off"
+  fi
+  part discovery off
+}
+
+# ------------------------------------------------------------------ read-only core, noexec, /proc
+
+# bind_flags DIR FLAGS: DIR mounted on itself (it need not be a partition) with these flags
+bind_flags() {
+  local dir=$1 flags=$2 key
+  key=bind${dir//\//-}
+  mkdir -p "$RUN"
+  if [[ ! -e $RUN/$key ]]; then
+    # rbind: what is mounted below stays (/boot/efi, sockets in /tmp)
+    sys mount --rbind "$R$dir" "$R$dir" || return 1
+    : >"$RUN/$key"
+  fi
+  sys mount -o "remount,bind,$flags" "$R$dir"
+}
+bound() { [[ -e $RUN/bind${1//\//-} ]]; }
+
+core_writable() {
+  local dir
+  # (installing: /run is the live system's, and so are the mounts noted there)
+  running || return 0
+  for dir in /usr /boot; do
+    if bound "$dir"; then quiet mount -o remount,bind,rw "$R$dir" || true; fi
+  done
+}
+
+core_part() {
+  local level=$1 dir bad=0
+  if ((level < 3)); then
+    core_writable
+    part core off
+    return
+  fi
+  if is_live; then
+    part core off live
+    return
+  fi
+  if ! running; then
+    part core reboot first-start
+    return
+  fi
+  if unlocked && ((level < 5)); then
+    core_writable
+    part core off unlocked
+    return
+  fi
+  for dir in /usr /boot; do
+    bind_flags "$dir" ro || bad=1
+  done
+  if ((bad)); then part core failed; else part core ok; fi
+}
+
+# the Downloads folder of every person's account (only a real folder inside their home: the
+# name comes from a file they can edit)
+download_dirs() {
+  local name uid home dir line
+  while IFS=: read -r name _ uid _ _ home _; do
+    ((uid >= 1000 && uid < 60000)) || continue
+    [[ -d $R$home && $home == /home/* ]] || continue
+    dir=$home/Downloads
+    if [[ -f $R$home/.config/user-dirs.dirs ]]; then
+      line=$(sed -n 's/^XDG_DOWNLOAD_DIR="\$HOME\/\([^"$`\\]*\)"$/\1/p' "$R$home/.config/user-dirs.dirs" | tail -1)
+      if [[ -n $line ]]; then dir=$home/${line%/}; fi
+    fi
+    if [[ ! -e $R$dir && ! -L $R$dir ]]; then
+      if ((SIM)); then mkdir -p "$R$dir"; else install -d -o "$name" -g "$(id -gn "$name")" "$dir" || continue; fi
+    fi
+    [[ -d $R$dir && ! -L $R$dir && $(realpath "$R$dir") == "$(realpath "$R$home")"/* ]] || continue
+    echo "$dir"
+  done < <(if ((SIM)); then cat "$R/etc/passwd" 2>/dev/null; else getent passwd; fi)
+}
+
+noexec_off() {
+  local dir
+  running || return 0
+  [[ -f $RUN/noexec-list ]] || return 0
+  while IFS= read -r dir; do
+    if [[ -n $dir ]]; then quiet mount -o remount,bind,exec "$R$dir" || true; fi
+  done <"$RUN/noexec-list"
+}
+
+noexec_part() {
+  local level=$1 dir bad=0
+  if ((level < 5)); then
+    noexec_off
+    part noexec off
+    return
+  fi
+  if ! running; then
+    part noexec reboot first-start
+    return
+  fi
+  mkdir -p "$RUN"
+  : >"$RUN/noexec-list"
+  while IFS= read -r dir; do
+    [[ -d $R$dir ]] || continue
+    if bind_flags "$dir" noexec,nosuid,nodev; then echo "$dir" >>"$RUN/noexec-list"; else bad=1; fi
+  done < <(
+    echo /tmp
+    echo /var/tmp
+    download_dirs
+  )
+  if ((bad)); then part noexec failed; else part noexec ok; fi
+}
+
+proc_hidden() { grep -qE '^proc /proc proc [^ ]*hidepid=(2|invisible)' /proc/mounts 2>/dev/null; }
+
+# Levels 3-5: other accounts' processes are invisible. systemd-logind, polkit and rtkit must
+# still see them, so they join a group, and that only counts once they start again: raising
+# the level takes effect at the next start.
+proc_part() {
+  local level=$1 drop=$R/etc/systemd/system/systemd-logind.service.d/lithe-hidepid.conf u gid bad=0
+  if ((level < 3)); then
+    if [[ -f $drop ]]; then
+      rm -f "$drop"
+      if running; then quiet systemctl daemon-reload || true; fi
+    fi
+    if running; then quiet mount -o remount,hidepid=0,gid=0 "$R/proc" || true; fi
+    part proc off
+    return
+  fi
+  if is_live; then
+    part proc off live
+    return
+  fi
+  quiet groupadd -rf lithe-proc || bad=1
+  for u in polkitd rtkit; do
+    if ((SIM)) || { if running; then getent passwd "$u" >/dev/null; else grep -q "^$u:" /etc/passwd; fi; }; then
+      quiet usermod -aG lithe-proc "$u" || bad=1
+    fi
+  done
+  printf '# Written by lithe-security\n[Service]\nSupplementaryGroups=lithe-proc\n' | put "$drop" || bad=1
+  if ((bad)); then
+    part proc failed
+    return
+  fi
+  if [[ $MODE == boot ]]; then
+    if ((SIM)); then gid=999; else gid=$(getent group lithe-proc | cut -d: -f3); fi
+    quiet systemctl daemon-reload || true
+    if [[ -n $gid ]] && quiet mount -o "remount,hidepid=2,gid=$gid" "$R/proc"; then part proc ok; else part proc failed; fi
+  elif ((!SIM)) && running && proc_hidden; then
+    part proc ok
+  else
+    part proc reboot first-start
+  fi
+}
+
+# ------------------------------------------------------------------ kernel lockdown
+
+lockdown_rank() {
+  case $1 in
+    integrity) echo 1 ;;
+    confidentiality) echo 2 ;;
+    *) echo 0 ;;
+  esac
+}
+
+# the boot loader's setting; returns 0 when it changed
+write_grub() {
+  local want=$1 new
+  if [[ $want == none ]]; then
+    [[ -f $GRUB ]] || return 1
+    rm -f "$GRUB"
+    return 0
+  fi
+  new=$(printf '# Written by lithe-security\nGRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX lockdown=%s"' "$want")
+  [[ -f $GRUB && $(cat "$GRUB") == "$new" ]] && return 1
+  echo "$new" | put "$GRUB"
+}
+
+want_lockdown() {
+  case $1 in
+    4) echo integrity ;;
+    5) echo confidentiality ;;
+    *) echo none ;;
+  esac
+}
+
+update_boot_loader() {
+  running || return 0 # the installer runs update-grub itself, afterwards
+  have update-grub || return 0
+  core_writable
+  quiet update-grub
+}
+
+lockdown_part() {
+  local want current file=$R/sys/kernel/security/lockdown
+  want=$(want_lockdown "$1")
+  if is_live; then
+    part lockdown off live
+    return
+  fi
+  if write_grub "$want"; then
+    update_boot_loader || {
+      part lockdown failed
+      return
+    }
+  fi
+  if ! running; then
+    if [[ $want == none ]]; then part lockdown off; else part lockdown reboot first-start; fi
+    return
+  fi
+  if [[ ! -f $file ]]; then
+    if [[ $want == none ]]; then part lockdown off; else part lockdown unavailable no-kernel; fi
+    return
+  fi
+  current=$(sed -n 's/.*\[\([a-z]*\)\].*/\1/p' "$file")
+  if (($(lockdown_rank "$want") > $(lockdown_rank "$current"))); then
+    if echo "$want" >"$file" 2>/dev/null; then part lockdown ok "$want"; else part lockdown reboot kernel-lock; fi
+  elif (($(lockdown_rank "$want") < $(lockdown_rank "$current"))); then
+    part lockdown reboot kernel-lock
+  elif [[ $want == none ]]; then
+    part lockdown off
+  else
+    part lockdown ok "$want"
+  fi
+}
+
+# ------------------------------------------------------------------ USB, cameras, Bluetooth
+
+conf_key() { # FILE KEY VALUE
+  mkdir -p "$(dirname "$1")"
+  touch "$1"
+  if grep -q "^$2=" "$1"; then sed -i "s|^$2=.*|$2=$3|" "$1"; else echo "$2=$3" >>"$1"; fi
+}
+
+usb_hosts() { # VALUE: whether newly plugged devices work without being allowed
+  local f bad=0
+  for f in "$R"/sys/bus/usb/devices/usb*/authorized_default; do
+    [[ -e $f ]] || continue
+    echo "$1" >"$f" 2>/dev/null || bad=1
+  done
+  return $bad
+}
+
+usb_authorize_all() {
+  local f
+  usb_hosts 1 || true
+  for f in "$R"/sys/bus/usb/devices/*/authorized; do
+    if [[ -e $f && $(cat "$f" 2>/dev/null) == 0 ]]; then echo 1 >"$f" 2>/dev/null || true; fi
+  done
+}
+
+usb_rule_file() { echo "$R/etc/polkit-1/rules.d/11-lithe-usbguard.rules"; }
+
+guard_stop() {
+  rm -f "$(usb_rule_file)"
+  if marked usbguard; then
+    svc_off usbguard-dbus.service || true
+    svc_off usbguard.service || true
+    unmark usbguard
+  fi
+}
+
+guard_start() {
+  local rules=$R/etc/usbguard/rules.conf conf=$R/etc/usbguard/usbguard-daemon.conf new bad=0
+  if ! have usbguard; then
+    part usb unavailable no-package
+    return
+  fi
+  if ! running; then
+    # the list of allowed devices is made at the first start, on the machine as it is then:
+    # until then the service stays off (a stale list could block the keyboard)
+    quiet systemctl disable usbguard.service usbguard-dbus.service || true
+    unmark usbguard
+    part usb reboot first-start
+    return
+  fi
+  if ! marked usbguard; then
+    # everything plugged in right now is allowed, the keyboard and mouse above all. With no
+    # list, USBGuard is not started at all.
+    mkdir -p "$D"
+    new=$D/usb-rules.new
+    if ((SIM)); then
+      if [[ -n ${LITHE_SEC_TEST_NO_USB:-} ]]; then : >"$new"; else echo 'allow id 1d6b:0002' >"$new"; fi
+    else
+      usbguard generate-policy >"$new" 2>/dev/null || : >"$new"
+    fi
+    if ! grep -q '^allow ' "$new"; then
+      rm -f "$new"
+      part usb failed no-policy
+      return
+    fi
+    mkdir -p "$(dirname "$rules")"
+    chmod 600 "$new"
+    mv "$new" "$rules"
+  fi
+  conf_key "$conf" ImplicitPolicyTarget block
+  # apply-policy (not "block"): a device allowed "always" keeps working when plugged in again
+  conf_key "$conf" InsertedDevicePolicy apply-policy
+  # what is plugged in when the computer starts works: the way back for a new keyboard
+  conf_key "$conf" PresentDevicePolicy allow
+  chmod 600 "$conf"
+  mark usbguard
+  svc_on usbguard.service || bad=1
+  svc_on usbguard-dbus.service || bad=1
+  # LitheOS may list blocked devices (to ask about them); allowing one needs the password
+  put "$(usb_rule_file)" <<'EOF' || bad=1
+// Written by lithe-security
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.usbguard.Devices1.listDevices" && subject.local && subject.active && subject.isInGroup("sudo")) {
+        return polkit.Result.YES;
+    }
+});
+EOF
+  if ((bad)); then
+    guard_stop
+    usb_authorize_all
+    part usb failed
+  else
+    part usb ok ask
+  fi
+}
+
+usb_part() {
+  local level=$1
+  if ((level == 5)); then
+    guard_stop
+    if ! running; then
+      part usb reboot first-start
+    elif usb_hosts 0; then
+      part usb ok blocked
+    else
+      part usb failed
+    fi
+    return
+  fi
+  if ((level == 4)) || usb_asked; then
+    # leaving level 5's block: the hosts first, then USBGuard takes over
+    if running; then usb_hosts 1 || true; fi
+    guard_start
+    return
+  fi
+  guard_stop
+  if running; then usb_authorize_all; fi
+  part usb off
+}
+
+hardware_part() {
+  local level=$1 m want=() old=() bad=0 waits=0
+  if ((level == 5)); then
+    want=(btusb uvcvideo snd_usb_audio)
+  elif ! camera_allowed; then
+    want=(uvcvideo)
+  fi
+  if [[ -f $MODPROBE ]]; then
+    while read -r m; do old+=("$m"); done < <(awk '$1 == "install" {print $2}' "$MODPROBE")
+  fi
+  if ((${#want[@]})); then
+    {
+      echo "# Written by lithe-security: these drivers don't load"
+      for m in "${want[@]}"; do
+        echo "blacklist $m"
+        echo "install $m /bin/false"
+      done
+    } | put "$MODPROBE" || bad=1
+  else
+    rm -f "$MODPROBE"
+  fi
+  if running; then
+    for m in "${want[@]}"; do
+      if ((SIM)) || [[ -d /sys/module/$m ]]; then
+        quiet modprobe -r "$m" || waits=1 # in use
+      fi
+    done
+    local lifted=0
+    for m in "${old[@]}"; do
+      if [[ " ${want[*]} " != *" $m "* ]]; then
+        lifted=1
+        quiet modprobe "$m" || true
+      fi
+    done
+    if ((lifted)); then quiet udevadm trigger --subsystem-match=usb --action=add || true; fi
+  fi
+  # Thunderbolt devices work only once bolt allows them
+  if ((level == 5)); then
+    if unit_exists bolt.service; then
+      quiet systemctl mask bolt.service || bad=1
+      if running; then quiet systemctl stop "${NOBLOCK[@]}" bolt.service || true; fi
+      mark bolt
+    fi
+  elif marked bolt; then
+    quiet systemctl unmask bolt.service || true
+    unmark bolt
+  fi
+  if ((bad)); then
+    part hardware failed
+  elif ((waits)); then
+    part hardware reboot in-use
+  elif ((level == 5)); then
+    part hardware ok devices-off
+  elif ((${#want[@]})); then
+    part hardware ok camera-off
+  else
+    part hardware off
+  fi
+}
+
+# ------------------------------------------------------------------ Iris
+
+# The policy Iris obeys (system/services/iris reads this file; it can't change it). The same
+# table is in system/services/iris/policy.ts, for computers where no level was applied yet:
+# scripts/test-iris.sh compares them. "ui_toggle" is how things look and sound (theme, night
+# light, do not disturb); "system_setting" is the rest (radios, services).
+#
+# The user's own Iris permissions (iris-custom) are a second file that only that verb writes:
+# applying, installing or booting a level never changes it.
+IRIS_CAPS='read_files write_files run_commands network_access ui_toggles system_settings voice_wake model_downloads'
+
+iris_own_rules() { grep -qE '"followSecurityLevel": false' "$R/etc/lithe/iris-custom-policy.json" 2>/dev/null; }
+
+iris_custom() {
+  local mode=${1:-} pair name cap follow=true sep=
+  local -A chosen=()
+  [[ $mode == follow || $mode == custom ]] || fail "iris-custom follow|custom CAPABILITY=allow|ask|block ..."
+  shift
+  for pair in "$@"; do
+    [[ $pair =~ ^([a-z_]+)=(allow|ask|block)$ ]] || fail "not a permission: $pair"
+    name=${BASH_REMATCH[1]}
+    [[ " $IRIS_CAPS " == *" $name "* ]] || fail "unknown permission: $name"
+    chosen[$name]=${BASH_REMATCH[2]}
+  done
+  for cap in $IRIS_CAPS; do [[ -n ${chosen[$cap]:-} ]] || fail "missing permission: $cap"; done
+  if [[ $mode == custom ]]; then follow=false; fi
+  {
+    echo '{'
+    echo "  \"followSecurityLevel\": $follow,"
+    echo '  "capabilities": {'
+    for cap in $IRIS_CAPS; do
+      printf '%s    "%s": "%s"' "$sep" "$cap" "${chosen[$cap]}"
+      sep=$',\n'
+    done
+    printf '\n  }\n}\n'
+  } | put "$R/etc/lithe/iris-custom-policy.json" || fail "the permissions could not be saved"
+}
+
+iris_part() {
+  local level=$1 enabled=true net=true voice=true tools confirm u
+  case $level in
+    0) tools='"*"' confirm='' ;;
+    1) tools='"*"' confirm='"file_delete"' ;;
+    2) tools='"media", "brightness", "volume", "app_launch", "ui_toggle", "system_setting", "shell_exec", "file_delete"' confirm='"file_delete", "system_setting", "shell_exec"' ;;
+    3) tools='"media", "brightness", "volume", "app_launch"' confirm='"file_delete", "system_setting", "shell_exec"' ;;
+    4) tools='"media", "brightness", "volume", "app_launch"' confirm='"file_delete", "system_setting", "shell_exec"' net=false voice=false ;;
+    *) tools='' confirm='' enabled=false net=false voice=false ;;
+  esac
+  put "$R/etc/lithe/iris-policy.json" <<EOF || {
+{
+  "securityLevel": $level,
+  "enabled": $enabled,
+  "allowNetworkAccess": $net,
+  "allowedToolCategories": [$tools],
+  "requireUserConfirmation": [$confirm],
+  "allowVoiceWake": $voice
+}
+EOF
+    part iris failed
+    return
+  }
+  if ((level == 5)); then
+    # (the system's AI services stay masked even with the user's own rules for LitheOS's Iris)
+    for u in lithe-iris.service ollama.service; do
+      quiet systemctl mask "$u" || true
+      if running; then quiet systemctl stop "${NOBLOCK[@]}" "$u" || true; fi
+    done
+    mark iris-masked
+    if iris_own_rules; then part iris ok custom; else part iris ok disabled; fi
+    return
+  fi
+  if marked iris-masked; then
+    quiet systemctl unmask lithe-iris.service ollama.service || true
+    unmark iris-masked
+  fi
+  if iris_own_rules; then part iris ok custom; else part iris ok policy; fi
+}
+
+# ------------------------------------------------------------------ the whole level
+
+# what keeps the level through restarts and package installs
+install_pieces() {
+  local bad=0
+  if [[ ! -e $SELF ]]; then
+    core_writable
+    mkdir -p "$(dirname "$SELF")"
+    cp "$0" "$SELF" && chmod 755 "$SELF" || bad=1
+  fi
+  put "$UNIT" <<'EOF' || bad=1
+# Written by lithe-security
+[Unit]
+Description=LitheOS security level
+After=local-fs.target systemd-sysctl.service apparmor.service systemd-modules-load.service ufw.service
+Before=getty@tty1.service display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/lithe-security boot
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  put "$APT_HOOK" <<'EOF' || bad=1
+// Written by lithe-security: the system is writable (and /tmp runs programs) while packages
+// are installed, and locked again right after.
+DPkg::Pre-Invoke { "if [ -x /usr/local/sbin/lithe-security ]; then /usr/local/sbin/lithe-security apt-pre || true; fi"; };
+DPkg::Post-Invoke { "if [ -x /usr/local/sbin/lithe-security ]; then /usr/local/sbin/lithe-security apt-post || true; fi"; };
+EOF
+  if running; then quiet systemctl daemon-reload || true; fi
+  quiet systemctl enable lithe-security.service || bad=1
+  if ((bad)); then part startup failed; else part startup ok; fi
+}
+
+json_str() {
+  if [[ -n $1 ]]; then printf '"%s"' "$1"; else printf null; fi
+}
+
+write_status() {
+  local level pending until reboot=false first=1 id state why spec
+  level=$(meta_get level)
+  pending=$(meta_get pending)
+  until=$(cat "$RUN/unlock-until" 2>/dev/null || echo 0)
+  unlocked || until=0
+  if [[ -n $pending ]] || grep -qE '^[a-z]+ reboot' "$PARTS_FILE" 2>/dev/null; then reboot=true; fi
+  {
+    echo '{'
+    echo "  \"level\": ${level:-null},"
+    echo "  \"pending\": ${pending:-null},"
+    echo "  \"rebootRequired\": $reboot,"
+    echo "  \"bootId\": \"$(boot_id)\","
+    echo "  \"appliedAt\": \"$(meta_get appliedAt)\","
+    echo "  \"mode\": \"$(meta_get mode)\","
+    echo "  \"unlockedUntil\": $until,"
+    echo "  \"camera\": $(if camera_allowed; then echo true; else echo false; fi),"
+    echo "  \"usbGuard\": $(if usb_asked; then echo true; else echo false; fi),"
+    printf '  "allowOut": ['
+    while IFS= read -r spec; do
+      [[ $spec =~ $SPEC_RE ]] || continue
+      if ((first)); then first=0; else printf ', '; fi
+      printf '"%s"' "$spec"
+    done < <(allow_list)
+    # what each allowed domain name resolved to
+    printf '],\n  "allowResolved": {'
+    first=1
+    while IFS= read -r spec; do
+      if ((first)); then first=0; else printf ', '; fi
+      printf '"%s": [%s]' "$spec" "$(awk -v e="$spec" '{ if (substr($0, length($1" "$2" "$3) + 2) == e) printf "%s\"%s\"", (n++ ? ", " : ""), $1 }' "$NAMES_FILE" 2>/dev/null)"
+    done < <(allowed_names)
+    printf '},\n  "parts": ['
+    first=1
+    while read -r id state why; do
+      [[ -n $id ]] || continue
+      if ((first)); then first=0; else printf ','; fi
+      printf '\n    { "id": "%s", "state": "%s", "why": %s }' "$id" "$state" "$(json_str "$why")"
+    done <"$PARTS_FILE"
+    printf '\n  ]\n}\n'
+  } | put "$STATUS"
+}
+
+save_level() { echo "$1" | put "$LEVEL_FILE"; }
+saved_level() {
+  local v
+  v=$(cat "$LEVEL_FILE" 2>/dev/null || true)
+  if [[ $v =~ ^[0-5]$ ]]; then echo "$v"; fi
+}
+
+# apply_all LEVEL APPLY_FIREWALL
+apply_all() {
+  local level=$1 fw=$2
+  mkdir -p "$D" "$EXTRAS"
+  chmod 755 "$LIB" "$D"
+  : >"$PARTS_FILE"
+  if ((level != 0)); then drop_nopasswd; fi
+  if running; then core_writable; fi
+  install_pieces
+  sysctl_part "$level"
+  coredump_part "$level"
+  firewall_part "$level" "$fw"
+  apparmor_part "$level"
+  updates_part "$level"
+  audit_part "$level"
+  network_parts "$level"
+  names_part "$level"
+  discovery_part "$level"
+  usb_part "$level"
+  hardware_part "$level"
+  proc_part "$level"
+  noexec_part "$level"
+  lockdown_part "$level"
+  iris_part "$level"
+  polkit_part "$level"
+  root_part
+  # last: from here on administrators have only what the level leaves them, and /usr is shut
+  sudo_part "$level"
+  core_part "$level"
+  save_level "$level"
+  meta_set level "$level"
+  meta_set pending ""
+  meta_set appliedAt "$(date -u +%FT%TZ)"
+  meta_set mode "$MODE"
+  write_status
+}
+
+do_apply() {
+  local level=$1 active
+  active=$(meta_get level)
+  if [[ $active == 5 && $level != 5 ]]; then
+    # Leaving level 5 only takes effect at the next start, so nothing running now can quietly
+    # take the protection away: here only what that start reads is written.
+    save_level "$level"
+    write_sysctl "$level" || fail "cannot write $SYSCTL"
+    if ! is_live && write_grub "$(want_lockdown "$level")"; then
+      update_boot_loader || echo "WARNING: update-grub failed"
+      core_part 5 >/dev/null
+    fi
+    meta_set pending "$level"
+    meta_set pendingBoot "$(boot_id)"
+    meta_set mode live
+    write_status
+    echo "@@PENDING $level"
+    return
+  fi
+  rm -f "$RUN/unlock-until"
+  apply_all "$level" 1
+}
+
+do_boot() {
+  local level fw=0
+  MODE=boot
+  NOBLOCK=(--no-block)
+  level=$(saved_level)
+  [[ -n $level ]] || exit 0
+  if still_same_boot; then fail "restart the computer first"; fi
+  # after installing, or a change that waited for this start: the firewall too
+  if [[ $(meta_get mode) == install || -n $(meta_get pending) || $(meta_get level) != "$level" ]]; then fw=1; fi
+  rm -rf "$RUN"
+  if ((!SIM)); then udevadm settle --timeout=10 || true; fi
+  apply_all "$level" "$fw"
+}
+
+active_level() {
+  local v
+  v=$(meta_get level)
+  [[ $v =~ ^[0-5]$ ]] || fail "no security level is in force yet"
+  echo "$v"
+}
+
+# ------------------------------------------------------------------ the verbs
+
+verb=${1:-}
+shift || true
+
+# one change at a time (apt's hooks wait, but never block apt for long)
+if have flock && [[ $verb != status ]]; then
+  mkdir -p "$R/run"
+  exec 9>"$R/run/lithe-security.lock"
+  case $verb in
+    apt-pre | apt-post) flock -w 20 9 || exit 0 ;;
+    *) flock -w 120 9 || fail "another change is still running" ;;
+  esac
+fi
+
+case $verb in
+  apply)
+    [[ ${1:-} =~ ^[0-5]$ ]] || fail "apply 0-5"
+    do_apply "$1"
+    ;;
+  install)
+    [[ ${1:-} =~ ^[0-5]$ ]] || fail "install 0-5"
+    # only for a system that isn't running: on this one it would skip the rules for lowering
+    if ((!SIM)) && ! in_chroot; then fail "install is for the installer's new system; use apply"; fi
+    MODE=install
+    rm -rf "$D"
+    apply_all "$1" 1
+    [[ $(saved_level) == "$1" && -f $STATUS ]] || fail "the level could not be saved"
+    ;;
+  boot) do_boot ;;
+  camera)
+    [[ ${1:-} =~ ^(on|off)$ ]] || fail "camera on|off"
+    level=$(active_level) || exit 2
+    [[ -z $(meta_get pending) ]] || fail "restart first"
+    if [[ $1 == on && $level == 5 ]]; then fail "cameras stay off at level 5"; fi
+    echo "$1" | put "$EXTRAS/camera"
+    hardware_part "$level"
+    write_status
+    ;;
+  usb-guard)
+    [[ ${1:-} =~ ^(on|off)$ ]] || fail "usb-guard on|off"
+    level=$(active_level) || exit 2
+    [[ -z $(meta_get pending) ]] || fail "restart first"
+    if ((level >= 4)); then fail "set by the security level"; fi
+    echo "$1" | put "$EXTRAS/usbguard"
+    usb_part "$level"
+    write_status
+    ;;
+  usb)
+    [[ ${1:-} =~ ^(once|always|block)$ && ${2:-} =~ ^[0-9]{1,6}$ ]] || fail "usb once|always|block ID"
+    marked usbguard || fail "USB approval is off"
+    case $1 in
+      once) sys usbguard allow-device "$2" ;;
+      always) sys usbguard allow-device -p "$2" ;;
+      block) sys usbguard block-device "$2" ;;
+    esac || fail "usbguard refused"
+    ;;
+  allow-out)
+    action=${1:-}
+    spec=${2:-}
+    [[ $action =~ ^(add|del)$ && $spec =~ $SPEC_RE ]] || fail "allow-out add|del SPEC"
+    level=$(active_level) || exit 2
+    name=$(spec_name "$spec")
+    if [[ -n $name ]]; then spec=${name,,}${spec#"$name"}; fi
+    before=$(allow_list)
+    list=$(allow_list | grep -vxF "$spec" || true)
+    enforcing=0
+    if ((level == 5)) && have ufw; then enforcing=1; fi
+    if [[ $action == add ]]; then
+      list=$(printf '%s\n%s' "$list" "$spec")
+      (($(sed '/^$/d' <<<"$list" | wc -l) <= MAX_ALLOWED)) || fail "the list is full ($MAX_ALLOWED entries)"
+      # an address ufw refuses never gets into the list
+      if ((enforcing)) && [[ -z $name ]]; then allow_rule "$spec" || fail "ufw refused that address"; fi
+    fi
+    printf '%s\n' "$list" | sed '/^$/d' | put "$EXTRAS/allow-out"
+    if ((enforcing)); then
+      force=0
+      if [[ $action == del ]]; then
+        if [[ -z $name ]]; then allow_rule "$spec" delete || true; fi
+        # a rule just removed may also be one a domain name needs: all of them again
+        force=1
+      fi
+      sync_names "$force"
+      # a new name that can't be looked up is not kept: it would allow nothing
+      if [[ $action == add && -n $name ]] && ! awk -v e="$spec" '{ if (substr($0, length($1" "$2" "$3) + 2) == e) found = 1 } END { exit !found }' "$NAMES_FILE" 2>/dev/null; then
+        why=$NAMES_RESULT
+        printf '%s\n' "$before" | sed '/^$/d' | put "$EXTRAS/allow-out"
+        sync_names 0
+        if [[ $why == no-resolved ]]; then fail "domain names need encrypted DNS (systemd-resolved), which is not in force"; fi
+        fail "no addresses found for $name"
+      fi
+      if [[ -n $(allowed_names) ]]; then resolve_watch on || true; else resolve_watch off; fi
+      report_names
+    fi
+    write_status
+    ;;
+  refresh-allow)
+    level=$(meta_get level)
+    [[ $level == 5 ]] && have ufw || exit 0
+    [[ -n $(allowed_names) || -f $NAMES_FILE ]] || exit 0
+    before=$(cat "$NAMES_FILE" 2>/dev/null; grep '^allowlist ' "$PARTS_FILE" 2>/dev/null)
+    sync_names 0
+    report_names
+    # (only when something changed: Settings watches this file)
+    if [[ $(cat "$NAMES_FILE" 2>/dev/null; grep '^allowlist ' "$PARTS_FILE" 2>/dev/null) != "$before" ]]; then write_status; fi
+    ;;
+  unlock)
+    minutes=${1:-}
+    [[ $minutes =~ ^[0-9]{1,2}$ ]] && ((10#$minutes >= 1 && 10#$minutes <= 60)) || fail "unlock 1-60"
+    level=$(active_level) || exit 2
+    ((level == 3 || level == 4)) || fail "only levels 3 and 4 can be unlocked"
+    [[ -z $(meta_get pending) ]] || fail "restart first"
+    # the timer that locks it again comes first: without it, nothing is unlocked
+    quiet systemctl stop lithe-security-relock.timer || true
+    quiet systemctl reset-failed lithe-security-relock.service || true
+    quiet systemd-run --unit=lithe-security-relock --on-active="${minutes}min" --timer-property=AccuracySec=1s /usr/local/sbin/lithe-security relock ||
+      fail "the timer to lock it again could not be set"
+    mkdir -p "$RUN"
+    echo $(($(date +%s) + 10#$minutes * 60)) >"$RUN/unlock-until"
+    sudo_part "$level"
+    core_part "$level"
+    write_status
+    ;;
+  relock)
+    level=$(active_level) || exit 2
+    rm -f "$RUN/unlock-until"
+    sudo_part "$level"
+    core_part "$level"
+    write_status
+    quiet systemctl stop lithe-security-relock.timer || true
+    ;;
+  apt-pre)
+    core_writable
+    noexec_off
+    ;;
+  apt-post)
+    level=$(meta_get level)
+    if [[ $level =~ ^[0-5]$ ]]; then
+      if ((level >= 3)) && bound /usr && ! unlocked; then core_part "$level" >/dev/null; fi
+      if ((level == 5)) && [[ -f $RUN/noexec-list ]]; then noexec_part 5 >/dev/null; fi
+    fi
+    ;;
+  iris-custom)
+    iris_custom "$@"
+    # what Settings shows for the level's Iris part
+    level=$(meta_get level)
+    if [[ $level =~ ^[0-5]$ && -z $(meta_get pending) ]]; then
+      iris_part "$level"
+      write_status
+    fi
+    ;;
+  status) cat "$STATUS" 2>/dev/null || echo '{ "level": null }' ;;
+  *) fail "unknown action: ${verb:-none}" ;;
+esac
+exit 0

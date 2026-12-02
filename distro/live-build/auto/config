@@ -1,0 +1,17 @@
+#!/bin/sh
+# live-build settings for the LitheOS ISO. Run through scripts/build-iso.sh, not by hand.
+set -e
+
+lb config noauto \
+  --distribution trixie \
+  --architectures amd64 \
+  --archive-areas "main contrib non-free non-free-firmware" \
+  --debian-installer none \
+  --apt-recommends false \
+  --debootstrap-options "--include=ca-certificates" \
+  --memtest none \
+  --iso-application "LitheOS" \
+  --iso-publisher "LitheOS" \
+  --iso-volume "LitheOS" \
+  --bootappend-live "boot=live components quiet username=lithe hostname=litheos locales=en_US.UTF-8" \
+  "${@}"

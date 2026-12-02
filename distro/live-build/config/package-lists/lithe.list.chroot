@@ -1,0 +1,202 @@
+# ---- display: X11, window manager, compositor ----
+xserver-xorg-core
+xserver-xorg-video-all
+xserver-xorg-input-all
+xinit
+x11-xserver-utils
+x11-utils
+openbox
+picom
+dbus-x11
+
+# ---- graphics drivers: OpenGL/Vulkan (Mesa), video decoding, GPU firmware ----
+libgl1-mesa-dri
+libegl-mesa0
+mesa-vulkan-drivers
+va-driver-all
+firmware-intel-graphics
+firmware-amd-graphics
+# glxinfo: the session checks whether OpenGL is hardware-accelerated (picom's backend)
+mesa-utils
+# Settings → Graphics: which NVIDIA driver a card needs (the driver itself installs on demand)
+nvidia-detect
+
+# ---- virtual machines: guest tools (LitheOS starts the session parts itself) ----
+# VirtualBox: virtualbox-guest-x11/-utils come from Debian's fasttrack repository as local
+# packages (scripts/build-iso.sh); the keyring lets the installed system update them
+fasttrack-archive-keyring
+virtualbox-guest-utils
+virtualbox-guest-x11
+open-vm-tools
+open-vm-tools-desktop
+spice-vdagent
+qemu-guest-agent
+# the pointer devices go to ~/.lithe.log (scrolling problems in VMs)
+xinput
+
+# ---- what LitheOS (Electron 45) needs to run ----
+libnss3
+libnspr4
+libatk1.0-0t64
+libatk-bridge2.0-0t64
+libcups2t64
+libdrm2
+libgbm1
+libgtk-3-0t64
+libasound2t64
+libxkbcommon0
+libxcomposite1
+libxdamage1
+libxrandr2
+libxfixes3
+libpango-1.0-0
+libcairo2
+libsecret-1-0
+libxshmfence1
+libudev1
+
+# ---- fonts ----
+fonts-inter
+fonts-noto-core
+fonts-noto-color-emoji
+# Chinese, Japanese, Korean (language names in the installer)
+fonts-noto-cjk
+
+# ---- system ----
+network-manager
+# automatic time (Settings → Time → Set time automatically); "standard" priority in Debian,
+# so live-build leaves it out unless listed
+systemd-timesyncd
+sudo
+curl
+ca-certificates
+firmware-linux-free
+# Iris AI: what llama.cpp's own build (downloaded with a model) links against
+libgomp1
+libvulkan1
+# IrisAI's spoken replies (the microphone is read with parec, from pulseaudio-utils)
+espeak-ng
+
+# ---- desktop services LitheOS talks to (M2) ----
+dbus-user-session
+polkitd
+pipewire
+pipewire-pulse
+pipewire-alsa
+wireplumber
+# pactl subscribe: tells LitheOS when the volume changes
+pulseaudio-utils
+bluez
+upower
+# a lone tap of Super opens the launcher
+xcape
+# lithe-ctl (openbox keybinds -> LitheOS)
+netcat-openbsd
+xdg-utils
+xdg-user-dirs
+shared-mime-info
+adwaita-icon-theme
+hicolor-icon-theme
+# notify-send, to test notifications
+libnotify-bin
+# (Firefox is an edition app now: shared/editions.ts, skipped by "Install empty")
+# GTK 3 apps leave their header bar to openbox, so every window has the same one
+gtk3-nocsd
+
+# ---- LitheOS apps (M3) ----
+# Settings → Account: name and picture without the administrator password
+accountsservice
+# Files: drives (mount, eject)
+udisks2
+# Settings → About: graphics card name
+pciutils
+# terminal programs the Terminal must run well
+nano
+htop
+
+# ---- shared base of every edition (docs/... Edition Lineup V4) ----
+# apps from Flathub (added by the hook, from /etc/lithe/flathub.flatpakrepo)
+flatpak
+# system snapshots (Settings → Backup & System)
+timeshift
+unzip
+p7zip-full
+ffmpeg
+wget
+
+# ---- what Settings works with (small, every edition) ----
+# Power & Battery: power modes
+power-profiles-daemon
+# Display: brightness of external monitors (DDC/CI)
+ddcutil
+# Display: ambient light sensor (auto-brightness), when the computer has one
+iio-sensor-proxy
+# Accessibility: sticky, slow and bounce keys
+xkbset
+# Keyboard: NumLock on at start
+numlockx
+# Sound: alert and volume-change sounds
+sound-theme-freedesktop
+# Gaming: Vulkan check (vulkaninfo)
+vulkan-tools
+
+# (no xterm: LitheOS has its own Terminal)
+
+# ---- Security Levels (/usr/local/sbin/lithe-security); what runs depends on the level ----
+ufw
+apparmor
+unattended-upgrades
+auditd
+# the hook disables it: its package turns it on by itself
+usbguard
+# DNS over TLS (levels 4-5, and Settings → Network → DNS), so installing needs no internet for
+# it. The hook turns it off and undoes what its package does to /etc/resolv.conf
+systemd-resolved
+
+# ---- Install LitheOS (/usr/local/sbin/lithe-install) ----
+parted
+dosfstools
+squashfs-tools
+locales
+# boot loaders for the installed system: BIOS and UEFI (+ Secure Boot)
+grub2-common
+grub-pc-bin
+grub-efi-amd64-bin
+grub-efi-amd64-signed
+shim-signed
+efibootmgr
+
+# ---- live session essentials ----
+# lb config uses --apt-recommends false, which also skips what these packages only recommend.
+# live-config recommends user-setup (it creates the "lithe" user and its automatic login:
+# without it, boot ends in "Authentication failure"). Keep them listed here;
+# scripts/test-distro.sh checks it.
+user-setup
+live-boot
+live-config
+live-config-systemd
+live-tools
+dbus
+systemd-sysv
+sudo
+
+# ---- bare-metal hardware: firmware and CPU microcode (all in trixie's non-free-firmware) ----
+# Listed by name because the build uses --apt-recommends false. No nvidia-driver here: the ISO
+# must boot on Intel, AMD and NVIDIA machines alike (Settings → Graphics installs it on demand,
+# together with nvidia-smi, libcuda1 and nvidia-vulkan-icd, which Debian only recommends; libvulkan1
+# is in the system list above).
+# Ethernet (Realtek 2.5GbE) and Realtek Wi-Fi
+firmware-realtek
+# Intel Wi-Fi
+firmware-iwlwifi
+# Atheros / Qualcomm Wi-Fi
+firmware-atheros
+# Broadcom Wi-Fi (brcmfmac / brcmsmac)
+firmware-brcm80211
+# Bluetooth adapters that need firmware
+bluez-firmware
+# chipset and GPU extras, including NVIDIA's GSP/Nouveau firmware
+firmware-misc-nonfree
+# CPU security and bug fixes, loaded early at boot
+amd64-microcode
+intel-microcode

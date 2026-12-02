@@ -1,0 +1,130 @@
+#!/bin/sh
+# The LitheOS desktop session, started by startx. Order matters:
+#   0. a D-Bus session bus (notifications, PipeWire);
+#   1. picom (compositor) first: windows can only be see-through if it already runs;
+#   2. openbox (window manager);
+#   3. LitheOS itself, restarted automatically if it exits (Ctrl+Alt+R restarts it on purpose).
+#
+# Dev mode: in a VirtualBox VM, 10.0.2.2 is the host PC. If scripts/dev-vm.sh runs there,
+# LitheOS is taken from it instead of from this system: the system code and the picom/openbox
+# settings are downloaded at each start, and the windows load from the host's live dev
+# server, so changes show up without rebuilding the ISO.
+
+LOG="$HOME/.lithe.log"
+APP=/opt/litheos/app
+ELECTRON=/opt/litheos/electron/electron
+DEV_HOST=http://10.0.2.2:8787
+DEV_UI=http://10.0.2.2:5173
+
+# A D-Bus session bus: LitheOS is the notification server on it, and apps expect one.
+# Normally systemd-logind provides it; otherwise start one around this whole session.
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ]; then
+  if [ -S "/run/user/$(id -u)/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
+  elif command -v dbus-run-session >/dev/null 2>&1; then
+    exec dbus-run-session -- "$0" "$@"
+  fi
+fi
+export XDG_CURRENT_DESKTOP=LitheOS
+# The administrator folders too: menus name programs there (GParted is /usr/sbin/gparted)
+for dir in /usr/local/sbin /usr/sbin /sbin; do
+  case ":$PATH:" in *":$dir:"*) ;; *) PATH="$PATH:$dir" ;; esac
+done
+export PATH
+# Other apps leave their title bar to openbox (LitheOS's look): see system/env.ts frameEnv,
+# which does the same for what LitheOS starts. Firefox and Thunderbird:
+export MOZ_GTK_TITLEBAR_DECORATION=none
+# GTK 3 header bars (GTK 4 and libadwaita ignore this):
+nocsd=/usr/lib/x86_64-linux-gnu/libgtk3-nocsd.so.0
+if [ -f "$nocsd" ]; then
+  export GTK_CSD=0
+  export LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}$nocsd"
+fi
+# Services started by D-Bus or systemd --user (PipeWire...) must know this X display.
+dbus-update-activation-environment --systemd DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP MOZ_GTK_TITLEBAR_DECORATION >/dev/null 2>&1
+# ~/Desktop, ~/Documents... (named in the system language)
+xdg-user-dirs-update >/dev/null 2>&1
+
+export LITHE_COMPOSITOR=1
+# LitheOS restarts itself by exiting (Settings → Display → scale): this loop starts it again.
+export LITHE_SESSION=1
+PICOM_CONF=/etc/lithe/picom.conf
+OPENBOX_RC=/etc/lithe/openbox/rc.xml
+
+# picom draws with the GPU (glx backend) when OpenGL is hardware-accelerated, else with the
+# CPU (xrender). On real hardware it repaints only what changed; in a VM everything (VMSVGA
+# reports changes wrongly, which leaves black patches). Settings → System → Graphics can pick
+# another renderer: LitheOS then restarts picom itself (from $LITHE_PICOM_CONF).
+picom_conf() {
+  backend=xrender
+  if command -v glxinfo >/dev/null 2>&1 && glxinfo -B 2>/dev/null | grep -q 'Accelerated: yes'; then
+    backend=glx
+  fi
+  damage=true
+  systemd-detect-virt -q 2>/dev/null && damage=false
+  # not /tmp/lithe-picom.conf: that is dev mode's downloaded source
+  out="${XDG_RUNTIME_DIR:-/tmp}/lithe-picom-session.conf"
+  sed -e "s/^backend = .*/backend = \"$backend\";/" -e "s/^use-damage = .*/use-damage = $damage;/" "$1" >"$out"
+  echo "$(date '+%T') compositor: picom $backend, use-damage $damage" >>"$LOG"
+  echo "$out"
+}
+
+start_wm() {
+  export LITHE_PICOM_CONF="$PICOM_CONF"
+  # LitheOS writes the user's version of rc.xml (window buttons left/right, placement, keybinds)
+  # from this one; openbox starts with that version when it exists, and reloads it on changes.
+  export LITHE_OPENBOX_RC="$OPENBOX_RC"
+  rc="$OPENBOX_RC"
+  user_rc="${XDG_CONFIG_HOME:-$HOME/.config}/lithe/openbox/rc.xml"
+  [ -s "$user_rc" ] && [ "$OPENBOX_RC" != /tmp/lithe-rc.xml ] && rc="$user_rc"
+  export LITHE_OPENBOX_ACTIVE="$rc"
+  pkill -x picom 2>/dev/null
+  picom --config "$(picom_conf "$PICOM_CONF")" >>"$LOG" 2>&1 &
+  if pgrep -x openbox >/dev/null; then
+    openbox --replace --config-file "$rc" >>"$LOG" 2>&1 &
+  else
+    openbox --config-file "$rc" >>"$LOG" 2>&1 &
+  fi
+  # Wait for openbox to be up (it announces itself on the root window).
+  i=0
+  while [ $i -lt 50 ] && ! xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q window; do
+    sleep 0.1; i=$((i + 1))
+  done
+}
+
+start_wm
+
+# A lone tap of Super sends Alt+F1, which rc.xml binds to the launcher; Super+key still works.
+pkill -x xcape 2>/dev/null
+command -v xcape >/dev/null 2>&1 && xcape -e 'Super_L=Alt_L|F1' >>"$LOG" 2>&1
+
+while true; do
+  app="$APP"
+  unset LITHE_DEV_URL
+  if curl -fsS --max-time 1 "$DEV_HOST/lithe-dev.txt" >/dev/null 2>&1; then
+    dev=/tmp/lithe-dev-app
+    rm -rf "$dev" && mkdir -p "$dev/dist-system"
+    if curl -fsS --max-time 10 -o "$dev/package.json" "$DEV_HOST/package.json" &&
+       curl -fsS --max-time 10 -o "$dev/dist-system/main.cjs" "$DEV_HOST/dist-system/main.cjs" &&
+       curl -fsS --max-time 10 -o "$dev/dist-system/preload.cjs" "$DEV_HOST/dist-system/preload.cjs"; then
+      app="$dev"
+      export LITHE_DEV_URL="$DEV_UI"
+      echo "$(date '+%T') dev mode: LitheOS from the host PC" >>"$LOG"
+      # Also take picom's and openbox's settings from the host, so they can be tuned
+      # without a new ISO.
+      if curl -fsS --max-time 5 -o /tmp/lithe-picom.conf "$DEV_HOST/distro/picom/picom.conf" &&
+         curl -fsS --max-time 5 -o /tmp/lithe-rc.xml "$DEV_HOST/distro/openbox/rc.xml"; then
+        PICOM_CONF=/tmp/lithe-picom.conf
+        OPENBOX_RC=/tmp/lithe-rc.xml
+        start_wm
+      fi
+    else
+      echo "$(date '+%T') dev host found but download failed; using the built-in LitheOS" >>"$LOG"
+    fi
+  fi
+
+  # (LitheOS itself without gtk3-nocsd; it adds it again for the apps it starts)
+  env -u LD_PRELOAD -u GTK_CSD "$ELECTRON" "$app" --ozone-platform=x11 >>"$LOG" 2>&1
+  echo "$(date '+%T') LitheOS exited ($?), restarting" >>"$LOG"
+  sleep 1
+done

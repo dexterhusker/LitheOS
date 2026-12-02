@@ -1,0 +1,72 @@
+#!/bin/sh
+# Runs inside the new system while the ISO is built.
+set -e
+
+# Files copied in from WSL belong to the WSL user; the system's files belong to root.
+chown -R root:root /opt/litheos /etc/lithe /usr/local/bin/lithe-session /usr/local/bin/lithe-restart /usr/local/bin/lithe-ctl
+chmod 755 /usr/local/bin/lithe-session /usr/local/bin/lithe-restart /usr/local/bin/lithe-ctl
+# Stand-ins for LitheOS's own apps (xdg-open, default apps)
+chown root:root /usr/share/applications/lithe-*.desktop
+chmod 644 /usr/share/applications/lithe-*.desktop
+update-desktop-database -q /usr/share/applications 2>/dev/null || true
+# the installer's, Settings' and the security levels' root helpers
+chown root:root /usr/local/sbin/lithe-install /usr/local/sbin/lithe-admin /usr/local/sbin/lithe-security
+chmod 755 /usr/local/sbin/lithe-install /usr/local/sbin/lithe-admin /usr/local/sbin/lithe-security
+mkdir -p /var/lib/lithe
+
+# Security levels decide when these run, so none is on by itself. USBGuard above all: its
+# package enables it with a list of the devices of the computer that built the ISO, which
+# would block the keyboard and mouse everywhere else.
+for unit in usbguard.service usbguard-dbus.service auditd.service; do
+  systemctl disable "$unit" 2>/dev/null || true
+done
+for init in usbguard usbguard-dbus; do
+  update-rc.d "$init" disable 2>/dev/null || true
+done
+: >/etc/usbguard/rules.conf
+chmod 600 /etc/usbguard/rules.conf
+
+# systemd-resolved is in the image but off: NetworkManager handles DNS until level 4-5 or
+# Settings turns it on (which also links resolv.conf to it). Its package enables it, links
+# /etc/resolv.conf to it and has a boot rule that makes that link when the file is missing:
+# with the service off, any of those would leave the system without DNS.
+systemctl disable systemd-resolved.service
+mkdir -p /etc/tmpfiles.d
+ln -sf /dev/null /etc/tmpfiles.d/systemd-resolve.conf
+if [ -L /etc/resolv.conf ]; then
+  # a plain file again, with the same name servers (the rest of this build may need them);
+  # live-build puts the final one in place after this hook
+  dns=$(cat /etc/resolv.conf 2>/dev/null || true)
+  rm -f /etc/resolv.conf
+  printf '%s\n' "$dns" >/etc/resolv.conf
+fi
+# the package's backup of the building computer's DNS settings
+rm -f /etc/.resolv.conf.systemd-resolved.bak
+# /etc/resolv.conf is NetworkManager's link (conf.d/10-dns-symlink.conf: rc-manager=symlink),
+# never a plain or empty file. (live-build may replace it after this hook; NetworkManager
+# makes the link again at start.)
+rm -f /etc/resolv.conf
+ln -sf /run/NetworkManager/resolv.conf /etc/resolv.conf
+# automatic updates: the level turns them on (2 and up) or leaves them to Settings
+rm -f /etc/apt/apt.conf.d/20auto-upgrades
+
+# Flathub, on in every edition. From the file shipped in the image: the build's chroot can't
+# download over HTTPS.
+if command -v flatpak >/dev/null 2>&1; then
+  flatpak remote-add --system --if-not-exists flathub /etc/lithe/flathub.flatpakrepo || true
+fi
+# Firefox uses the system title bar (LitheOS's)
+chown root:root /etc/firefox-esr/lithe.js
+chmod 644 /etc/firefox-esr/lithe.js
+# so does Thunderbird (installed later by the Home edition: the preference is already waiting)
+chown root:root /etc/thunderbird /etc/thunderbird/pref /etc/thunderbird/pref/lithe.js
+chmod 644 /etc/thunderbird/pref/lithe.js
+
+# Electron's sandbox helper must be owned by root with the setuid bit, or Electron refuses
+# to start (and we don't want to run it with --no-sandbox).
+chmod 4755 /opt/litheos/electron/chrome-sandbox
+
+# Make LitheOS *the* X session: whatever starts X (live-config's automatic startx, our
+# .bash_profile, a later login screen) ends up in lithe-session instead of plain openbox.
+update-alternatives --install /usr/bin/x-session-manager x-session-manager /usr/local/bin/lithe-session 90
+update-alternatives --set x-session-manager /usr/local/bin/lithe-session

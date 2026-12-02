@@ -1,0 +1,2 @@
+# VirtualBox guest additions updates (Debian fasttrack; key from fasttrack-archive-keyring)
+deb [signed-by=/usr/share/keyrings/fasttrack-archive-keyring.gpg] https://fasttrack.debian.net/debian-fasttrack/ trixie-fasttrack main contrib

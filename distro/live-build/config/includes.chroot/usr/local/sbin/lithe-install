@@ -1,0 +1,713 @@
+#!/bin/bash
+# lithe-install — installs LitheOS on a whole disk ("Erase disk and install"), run as root by
+# LitheOS's installer (system/services/installer). Works on legacy BIOS (MBR + GRUB) and UEFI
+# (GPT + EFI partition + GRUB, with shim for Secure Boot).
+#
+#   lithe-install PLAN_FILE          install
+#   lithe-install --dry-run PLAN     check the plan and print what would be done (no root needed)
+#
+# PLAN_FILE has KEY=value lines (written by LitheOS, read here without ever running it):
+#   DISK FIRMWARE(uefi|bios) LABEL HOSTNAME USERNAME REALNAME_B64 PASSWORD_B64 TIMEZONE
+#   LOCALE KB_LAYOUT KB_VARIANT SETTINGS_DIR EDITION ADDONS IRIS SECURITY_LEVEL MULTIARCH
+#   PACKAGES_FILE SNAPSHOTS
+#   IRIS_PULSE IRIS_MODEL and, to download it, IRIS_MODEL_{FILE,URL,SIZE,SHA256} and
+#   IRIS_RUNTIME_{VERSION,URL,SIZE,SHA256}. A failed download never fails the install.
+# The file holds the password: it is deleted as soon as it is read.
+# SETTINGS_DIR: a folder whose contents go into the new user's home (settings, wallpapers).
+# PACKAGES_FILE: the edition's packages, "apt NAME" or "flatpak APP_ID" per line. They are
+# downloaded; with no internet the install still finishes, and /etc/lithe/edition.json lists
+# what is missing so Settings can finish the job later.
+#
+# Output for the installer: "@@STEP n" (1-6), "@@PROGRESS pct" (whole install),
+# "@@COPY pct path" (copying the system: share done and the file being written),
+# "@@IRIS pct" (downloading Iris's runtime, then its model),
+# "@@ERROR text", "@@DONE"; everything else is the log. The whole output is also saved to
+# /var/log/lithe-install.log (and copied into the installed system). The password never is.
+set -Eeuo pipefail
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive
+
+DRY=0
+if [[ ${1:-} == --dry-run ]]; then DRY=1; shift; fi
+PLAN=${1:?usage: lithe-install [--dry-run] PLAN_FILE}
+TARGET=/target
+SQUASH=/run/live/medium/live/filesystem.squashfs
+LOG=/var/log/lithe-install.log
+
+step() { echo "@@STEP $1"; }
+progress() { echo "@@PROGRESS $1"; }
+fail() {
+  echo "@@ERROR $*"
+  exit 1
+}
+log() { echo "$*"; }
+# shows a command in the log, then runs it
+run() {
+  echo "\$ $*"
+  "$@"
+}
+# any command that fails stops the install and says which one it was
+on_error() {
+  local code=$1 line=$2 cmd=$3
+  echo "@@ERROR \"$cmd\" failed (exit $code, line $line of lithe-install)"
+  exit "$code"
+}
+trap 'on_error $? $LINENO "$BASH_COMMAND"' ERR
+
+# ---------------------------------------------------------------- the plan
+
+declare -A P=()
+while IFS='=' read -r key value || [[ -n $key ]]; do
+  case $key in
+    DISK | FIRMWARE | LABEL | HOSTNAME | USERNAME | REALNAME_B64 | PASSWORD_B64 | TIMEZONE | LOCALE | KB_LAYOUT | KB_VARIANT | SETTINGS_DIR | \
+      EDITION | ADDONS | INSTALL_EMPTY | IRIS | SECURITY_LEVEL | MULTIARCH | PACKAGES_FILE | SNAPSHOTS | \
+      IRIS_PULSE | IRIS_MODEL | IRIS_MODEL_FILE | IRIS_MODEL_URL | IRIS_MODEL_SIZE | IRIS_MODEL_SHA256 | \
+      IRIS_RUNTIME_VERSION | IRIS_RUNTIME_URL | IRIS_RUNTIME_SIZE | IRIS_RUNTIME_SHA256)
+      P[$key]=$value
+      ;;
+  esac
+done <"$PLAN"
+((DRY)) || rm -f "$PLAN"
+
+DISK=${P[DISK]:-}
+FIRMWARE=${P[FIRMWARE]:-}
+LABEL=${P[LABEL]:-LitheOS}
+HOST=${P[HOSTNAME]:-}
+USERNAME=${P[USERNAME]:-}
+REALNAME=$(printf '%s' "${P[REALNAME_B64]:-}" | base64 -d 2>/dev/null || true)
+PASSWORD=$(printf '%s' "${P[PASSWORD_B64]:-}" | base64 -d 2>/dev/null || true)
+TZONE=${P[TIMEZONE]:-UTC}
+LOCALE=${P[LOCALE]:-en_US.UTF-8}
+KB_LAYOUT=${P[KB_LAYOUT]:-us}
+KB_VARIANT=${P[KB_VARIANT]:-}
+SETTINGS_DIR=${P[SETTINGS_DIR]:-}
+EDITION=${P[EDITION]:-home}
+ADDONS=${P[ADDONS]:-}
+INSTALL_EMPTY=${P[INSTALL_EMPTY]:-0}
+IRIS=${P[IRIS]:-0}
+IRIS_PULSE=${P[IRIS_PULSE]:-0}
+IRIS_MODEL=${P[IRIS_MODEL]:-}
+IRIS_MODEL_FILE=${P[IRIS_MODEL_FILE]:-}
+IRIS_MODEL_URL=${P[IRIS_MODEL_URL]:-}
+IRIS_MODEL_SIZE=${P[IRIS_MODEL_SIZE]:-}
+IRIS_MODEL_SHA256=${P[IRIS_MODEL_SHA256]:-}
+IRIS_RUNTIME_VERSION=${P[IRIS_RUNTIME_VERSION]:-}
+IRIS_RUNTIME_URL=${P[IRIS_RUNTIME_URL]:-}
+IRIS_RUNTIME_SIZE=${P[IRIS_RUNTIME_SIZE]:-}
+IRIS_RUNTIME_SHA256=${P[IRIS_RUNTIME_SHA256]:-}
+SECURITY_LEVEL=${P[SECURITY_LEVEL]:-2}
+MULTIARCH=${P[MULTIARCH]:-0}
+PACKAGES_FILE=${P[PACKAGES_FILE]:-}
+SNAPSHOTS=${P[SNAPSHOTS]:-}
+
+[[ $DISK =~ ^/dev/(sd[a-z]+|vd[a-z]+|hd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+)$ ]] || fail "not a disk: $DISK"
+[[ $FIRMWARE == uefi || $FIRMWARE == bios ]] || fail "unknown firmware: $FIRMWARE"
+[[ $USERNAME =~ ^[a-z_][a-z0-9_-]{0,30}$ ]] || fail "invalid user name"
+[[ $HOST =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || fail "invalid computer name"
+[[ $LABEL =~ ^[A-Za-z0-9_\ -]{1,16}$ ]] || LABEL=LitheOS
+[[ $TZONE =~ ^[A-Za-z0-9_+/-]+$ && -e /usr/share/zoneinfo/$TZONE ]] || TZONE=UTC
+[[ $LOCALE =~ ^(en_US|es_ES|ca_ES)\.UTF-8$ ]] || LOCALE=en_US.UTF-8
+[[ $KB_LAYOUT =~ ^[a-z]{2,8}$ ]] || KB_LAYOUT=us
+[[ $KB_VARIANT =~ ^[a-zA-Z0-9_-]{0,30}$ ]] || KB_VARIANT=
+[[ -n $PASSWORD ]] || fail "empty password"
+[[ $REALNAME != *:* && $REALNAME != *$'\n'* ]] || fail "invalid name"
+[[ $EDITION =~ ^(light|home|gaming|studio|pro|max)$ ]] || EDITION=home
+if [[ ! $ADDONS =~ ^[a-z,]*$ || ${#ADDONS} -gt 400 ]]; then ADDONS=; fi
+[[ $IRIS == 1 ]] || IRIS=0
+[[ $IRIS_PULSE == 1 ]] || IRIS_PULSE=0
+# LitheOS Light has no local models
+if [[ $EDITION == light ]]; then IRIS=0; fi
+if ((IRIS == 0)) || [[ ! $IRIS_MODEL =~ ^iris-(1b|5b|13b|27b)$ ]]; then IRIS_MODEL=; fi
+# what to download: all of it well formed and from the two places LitheOS uses, or nothing
+IRIS_DOWNLOAD=0
+if [[ -n $IRIS_MODEL &&
+  $IRIS_MODEL_FILE =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.gguf$ &&
+  $IRIS_MODEL_URL =~ ^https://huggingface\.co/[A-Za-z0-9._/-]+$ &&
+  $IRIS_MODEL_SIZE =~ ^[1-9][0-9]{0,11}$ && $IRIS_MODEL_SHA256 =~ ^[0-9a-f]{64}$ &&
+  $IRIS_RUNTIME_VERSION =~ ^b[0-9]{3,6}$ &&
+  $IRIS_RUNTIME_URL =~ ^https://github\.com/ggml-org/llama\.cpp/releases/download/[A-Za-z0-9._/-]+$ &&
+  $IRIS_RUNTIME_SIZE =~ ^[1-9][0-9]{0,11}$ && $IRIS_RUNTIME_SHA256 =~ ^[0-9a-f]{64}$ ]]; then
+  IRIS_DOWNLOAD=1
+fi
+[[ $SECURITY_LEVEL =~ ^[0-5]$ ]] || SECURITY_LEVEL=2
+[[ $MULTIARCH == 1 ]] || MULTIARCH=0
+[[ $INSTALL_EMPTY == 1 ]] || INSTALL_EMPTY=0
+[[ $SNAPSHOTS =~ ^(boot|hourly|daily|weekly|monthly):[0-9]{1,2}$ ]] || SNAPSHOTS=
+
+# the edition's packages (only well-formed names; anything else is ignored)
+APT_PKGS=()
+FLATPAKS=()
+SYSCTLS=()
+if [[ -n $PACKAGES_FILE && -f $PACKAGES_FILE ]]; then
+  while read -r kind name || [[ -n $kind ]]; do
+    if [[ $kind == apt && $name =~ ^[a-z0-9][a-z0-9.+-]*(:i386)?$ ]]; then
+      APT_PKGS+=("$name")
+    elif [[ $kind == flatpak && $name =~ ^[A-Za-z0-9_.-]+$ ]]; then
+      FLATPAKS+=("$name")
+    elif [[ $kind == sysctl && $name =~ ^[a-z0-9_]+(\.[a-z0-9_]+)+=[0-9]{1,12}$ ]]; then
+      SYSCTLS+=("$name")
+    fi
+  done <"$PACKAGES_FILE"
+fi
+
+# Wi-Fi networks joined while trying LitheOS (their passwords are in these files)
+wifi_profiles() {
+  local f
+  for f in /etc/NetworkManager/system-connections/*.nmconnection; do
+    if [[ -f $f ]] && grep -qE '^type=(wifi|802-11-wireless)$' "$f"; then echo "$f"; fi
+  done
+  return 0
+}
+
+# partitions: /dev/sda1 but /dev/nvme0n1p1
+if [[ $DISK =~ (nvme|mmcblk) ]]; then PART=${DISK}p; else PART=$DISK; fi
+if [[ $FIRMWARE == uefi ]]; then ESP=${PART}1 ROOT=${PART}2; else ESP= ROOT=${PART}1; fi
+
+if ((DRY)); then
+  log "plan: erase $DISK ($FIRMWARE), root $ROOT${ESP:+, EFI $ESP}, user $USERNAME ($REALNAME), host $HOST"
+  log "plan: time zone $TZONE, locale $LOCALE, keyboard $KB_LAYOUT${KB_VARIANT:++$KB_VARIANT}, label $LABEL"
+  log "plan: edition $EDITION${ADDONS:+ + $ADDONS}, Iris $IRIS, security level $SECURITY_LEVEL${SNAPSHOTS:+, snapshots $SNAPSHOTS}"
+  log "plan: install empty $INSTALL_EMPTY (1: the edition's recommended apps are skipped)"
+  log "plan: ${#APT_PKGS[@]} Debian packages (32-bit libraries: $MULTIARCH), ${#FLATPAKS[@]} Flathub apps"
+  if ((IRIS_DOWNLOAD)); then
+    log "plan: Iris Pulse $IRIS_PULSE, download $IRIS_MODEL ($IRIS_MODEL_FILE, $IRIS_MODEL_SIZE bytes) and llama.cpp $IRIS_RUNTIME_VERSION"
+  else
+    log "plan: Iris Pulse $IRIS_PULSE, no model to download"
+  fi
+  if ((${#APT_PKGS[@]})); then log "  apt: ${APT_PKGS[*]}"; fi
+  if ((${#FLATPAKS[@]})); then log "  flatpak: ${FLATPAKS[*]}"; fi
+  if [[ -n $SETTINGS_DIR && -d $SETTINGS_DIR ]]; then
+    log "plan: into /home/$USERNAME: $(cd "$SETTINGS_DIR" && find . -type f | sed 's|^\./||' | tr '\n' ' ')"
+  else
+    log "plan: no settings to carry over"
+  fi
+  wifi=$(wifi_profiles | xargs -r -n1 basename | tr '\n' ' ')
+  log "plan: Wi-Fi networks to keep: ${wifi:-none}"
+  echo "@@DONE"
+  exit 0
+fi
+
+[[ $(id -u) == 0 ]] || fail "must run as root"
+
+# everything from here on also goes to the log file
+mkdir -p "$(dirname "$LOG")"
+: >"$LOG"
+exec > >(tee -a "$LOG") 2>&1
+
+log "LitheOS installer, $(date -u '+%F %T UTC')"
+log "Computer: $(uname -r) kernel, $FIRMWARE firmware, $(awk '/MemTotal/ {printf "%.1f GB", $2/1048576}' /proc/meminfo) of memory"
+[[ -b $DISK ]] || fail "no such disk: $DISK"
+log "Disk: $DISK — $(lsblk -dno MODEL,SIZE "$DISK" 2>/dev/null | xargs)"
+[[ -f $SQUASH ]] || fail "the live system image is missing ($SQUASH): is this the LitheOS live USB?"
+log "System image: $SQUASH ($(du -h "$SQUASH" | cut -f1) compressed)"
+# never the stick LitheOS runs from
+live_src=$(findmnt -n -o SOURCE /run/live/medium 2>/dev/null || true)
+if [[ -n $live_src ]]; then
+  live_disk=/dev/$(lsblk -no PKNAME "$live_src" 2>/dev/null | head -1)
+  if [[ $live_disk == "$DISK" || $live_src == "$DISK" ]]; then fail "LitheOS is running from $DISK"; fi
+fi
+
+# ---------------------------------------------------------------- clean up, whatever happens
+
+cleanup() {
+  set +e
+  local m
+  for m in run sys/firmware/efi/efivars sys proc dev/pts dev boot/efi; do
+    # already-unmounted (or never mounted) virtual filesystems must not fail a finished install
+    if mountpoint -q "$TARGET/$m" 2>/dev/null; then umount -l "$TARGET/$m" 2>/dev/null || true; fi
+  done
+  if mountpoint -q "$TARGET" 2>/dev/null; then umount -l "$TARGET" 2>/dev/null || true; fi
+  return 0
+}
+trap cleanup EXIT
+
+in_target() { chroot "$TARGET" "$@"; }
+
+# ---------------------------------------------------------------- 1. disk
+
+step 1
+log "Preparing $DISK"
+for p in $(lsblk -lnpo NAME "$DISK" | tail -n +2); do
+  swapoff "$p" 2>/dev/null || true
+  umount -f "$p" 2>/dev/null || true
+done
+run wipefs -a "$DISK"
+if [[ $FIRMWARE == uefi ]]; then
+  log "GPT: 512 MiB EFI partition + LitheOS"
+  run parted -s "$DISK" mklabel gpt mkpart ESP fat32 1MiB 513MiB set 1 esp on mkpart LitheOS ext4 513MiB 100%
+else
+  log "MBR: one LitheOS partition"
+  run parted -s "$DISK" mklabel msdos mkpart primary ext4 1MiB 100% set 1 boot on
+fi
+partprobe "$DISK" 2>/dev/null || true
+udevadm settle
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if [[ -b $ROOT ]]; then break; fi
+  sleep 0.5
+done
+[[ -b $ROOT ]] || fail "the new partition $ROOT did not appear"
+run lsblk -o NAME,SIZE,TYPE,PARTLABEL "$DISK"
+if [[ -n $ESP ]]; then run mkfs.vfat -F 32 -n EFI "$ESP"; fi
+run mkfs.ext4 -F -L "$LABEL" "$ROOT"
+progress 6
+
+# ---------------------------------------------------------------- 2. system
+
+step 2
+mkdir -p "$TARGET"
+run mount "$ROOT" "$TARGET"
+total=$(unsquashfs -s "$SQUASH" | awk '/^Number of inodes/ {print $4}')
+[[ $total =~ ^[0-9]+$ && $total -gt 0 ]] || total=1
+log "Copying the system: $total files and folders (this takes a few minutes)"
+# -info lists every file as it is written: that is the log, and counting them gives the share
+# done (the whole install goes from 6 % to 70 % meanwhile)
+done_n=0
+last=-1
+copy_status=
+# (a plain `if` everywhere: a loop whose last test is false fails, and that ends the install —
+# exactly what broke the first version of this copy)
+while IFS= read -r line; do
+  if [[ $line == "$TARGET"* ]]; then
+    done_n=$((done_n + 1))
+    pct=$((done_n * 100 / total))
+    if ((pct > 100)); then pct=100; fi
+    echo "@@COPY $pct ${line#"$TARGET"}"
+    if ((pct != last)); then
+      last=$pct
+      progress $((6 + pct * 64 / 100))
+    fi
+  elif [[ $line =~ ^@@UNSQUASHFS-EXIT\ ([0-9]+)$ ]]; then
+    copy_status=${BASH_REMATCH[1]}
+  elif [[ -n $line ]]; then
+    log "$line"
+  fi
+done < <(
+  # its failure is reported by the check below, with its exit code
+  set +eE
+  trap - ERR
+  unsquashfs -f -info -d "$TARGET" "$SQUASH" 2>&1
+  echo "@@UNSQUASHFS-EXIT $?"
+)
+[[ $copy_status == 0 ]] || fail "copying the system failed (unsquashfs exit ${copy_status:-unknown}); see the lines above"
+echo "@@COPY 100"
+log "Copied $done_n files."
+mkdir -p "$TARGET/boot/efi"
+if [[ -n $ESP ]]; then run mount "$ESP" "$TARGET/boot/efi"; fi
+# the kernel: in the image, or else next to it on the stick
+if ! ls "$TARGET"/boot/vmlinuz-* >/dev/null 2>&1; then
+  kver=$(ls "$TARGET/lib/modules" | sort -V | tail -1)
+  log "The image has no kernel in /boot: copying the stick's ($kver)"
+  run cp "$(ls /run/live/medium/live/vmlinuz* | head -1)" "$TARGET/boot/vmlinuz-$kver"
+fi
+for m in dev dev/pts proc sys run; do mount --bind "/$m" "$TARGET/$m"; done
+if [[ $FIRMWARE == uefi && -d /sys/firmware/efi/efivars ]]; then
+  mount --bind /sys/firmware/efi/efivars "$TARGET/sys/firmware/efi/efivars" 2>/dev/null || true
+fi
+progress 72
+
+# ---------------------------------------------------------------- 3 + 4. edition, Iris
+
+step 3
+# apt: Debian's servers, never the live USB (the old AxisOS installer left file:/run/live/medium)
+cat >"$TARGET/etc/apt/sources.list" <<EOF
+deb http://deb.debian.org/debian trixie main contrib non-free non-free-firmware
+deb http://deb.debian.org/debian trixie-updates main contrib non-free non-free-firmware
+deb http://security.debian.org/debian-security trixie-security main contrib non-free non-free-firmware
+EOF
+find "$TARGET/etc/apt/sources.list.d" -type f ! -name 'fasttrack.list' -delete 2>/dev/null || true
+
+PENDING_APT=()
+PENDING_FLATPAK=()
+log "Lithe ${EDITION^}: ${#APT_PKGS[@]} Debian packages, ${#FLATPAKS[@]} Flathub apps"
+# the live system's name servers, for downloads from inside the new system
+resolv_saved=
+if [[ -e $TARGET/etc/resolv.conf || -L $TARGET/etc/resolv.conf ]]; then
+  resolv_saved=$TARGET/etc/resolv.conf.lithe-install
+  mv "$TARGET/etc/resolv.conf" "$resolv_saved"
+fi
+cp -L /etc/resolv.conf "$TARGET/etc/resolv.conf" 2>/dev/null || true
+# no services start inside the new system while packages are installed
+printf '#!/bin/sh\nexit 101\n' >"$TARGET/usr/sbin/policy-rc.d"
+chmod 755 "$TARGET/usr/sbin/policy-rc.d"
+
+online=0
+if ((${#APT_PKGS[@]} + ${#FLATPAKS[@]})); then
+  if getent hosts deb.debian.org >/dev/null 2>&1; then online=1; fi
+fi
+if ((online == 0 && ${#APT_PKGS[@]} + ${#FLATPAKS[@]} > 0)); then
+  log "No internet connection: the edition's apps will be installed later (Settings → Backup & System → Updates)."
+  PENDING_APT=("${APT_PKGS[@]}")
+  PENDING_FLATPAK=("${FLATPAKS[@]}")
+fi
+
+if ((online && ${#APT_PKGS[@]})); then
+  if ((MULTIARCH)); then run chroot "$TARGET" dpkg --add-architecture i386; fi
+  if ! run chroot "$TARGET" apt-get update; then
+    log "apt-get update failed: the edition's packages will be installed later."
+    PENDING_APT=("${APT_PKGS[@]}")
+  else
+    # steam-installer asks to accept Valve's licence: answered here (the user chose Gaming)
+    echo 'steam steam/question select I AGREE' | chroot "$TARGET" debconf-set-selections 2>/dev/null || true
+    echo 'steam steam/license note ""' | chroot "$TARGET" debconf-set-selections 2>/dev/null || true
+    # apt's progress ("pmstatus:pkg:42.5:...") moves the install from 72 % to 84 %
+    log "\$ apt-get install ${APT_PKGS[*]}"
+    status=0
+    chroot "$TARGET" apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+      -o APT::Status-Fd=3 "${APT_PKGS[@]}" 3> >(while IFS= read -r line; do
+        if [[ $line =~ ^(pm|dl)status:[^:]*:([0-9]+) ]]; then echo "@@PROGRESS $((72 + BASH_REMATCH[2] * 12 / 100))"; fi
+      done) || status=$?
+    if ((status != 0)); then
+      # one by one, so a single missing package doesn't take the others with it
+      log "Installing all at once failed (exit $status): trying one package at a time"
+      for pkg in "${APT_PKGS[@]}"; do
+        if ! chroot "$TARGET" apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$pkg" >/dev/null 2>&1; then
+          log "  could not install $pkg"
+          PENDING_APT+=("$pkg")
+        fi
+      done
+    fi
+  fi
+fi
+progress 84
+
+if ((online && ${#FLATPAKS[@]})); then
+  if run chroot "$TARGET" flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo; then
+    n=0
+    for app in "${FLATPAKS[@]}"; do
+      n=$((n + 1))
+      log "Flathub ($n/${#FLATPAKS[@]}): $app"
+      if ! chroot "$TARGET" flatpak install --system -y --noninteractive flathub "$app" >/dev/null 2>&1; then
+        log "  could not install $app"
+        PENDING_FLATPAK+=("$app")
+      fi
+      progress $((84 + n * 4 / ${#FLATPAKS[@]}))
+    done
+  else
+    log "Flathub can't be reached: its apps will be installed later."
+    PENDING_FLATPAK=("${FLATPAKS[@]}")
+  fi
+fi
+
+rm -f "$TARGET/usr/sbin/policy-rc.d"
+
+# the edition's kernel settings (part of the system, also with "Install empty")
+if ((${#SYSCTLS[@]})); then
+  mkdir -p "$TARGET/etc/sysctl.d"
+  {
+    echo "# Written by lithe-install: the $EDITION edition's kernel settings"
+    for kv in "${SYSCTLS[@]}"; do echo "${kv%%=*} = ${kv#*=}"; done
+  } >"$TARGET/etc/sysctl.d/90-lithe-edition.conf"
+  log "Kernel settings: ${SYSCTLS[*]}"
+fi
+rm -f "$TARGET/etc/resolv.conf"
+if [[ -n $resolv_saved ]]; then mv "$resolv_saved" "$TARGET/etc/resolv.conf"; fi
+
+# what this computer is (Settings reads it; "pending" is what still has to be installed)
+json_list() {
+  local first=1 x
+  printf '['
+  for x in "$@"; do
+    if ((first)); then first=0; else printf ', '; fi
+    printf '"%s"' "$x"
+  done
+  printf ']'
+}
+mkdir -p "$TARGET/etc/lithe"
+IFS=',' read -r -a addon_list <<<"$ADDONS"
+cat >"$TARGET/etc/lithe/edition.json" <<EOF
+{
+  "edition": "$EDITION",
+  "addons": $(json_list "${addon_list[@]}"),
+  "installEmpty": $([[ $INSTALL_EMPTY == 1 ]] && echo true || echo false),
+  "irisPulse": $([[ $IRIS_PULSE == 1 ]] && echo true || echo false),
+  "iris": $([[ $IRIS == 1 ]] && echo true || echo false),
+  "irisModel": "$IRIS_MODEL",
+  "securityLevel": $SECURITY_LEVEL,
+  "multiarch": $([[ $MULTIARCH == 1 ]] && echo true || echo false),
+  "pending": { "apt": $(json_list "${PENDING_APT[@]}"), "flatpak": $(json_list "${PENDING_FLATPAK[@]}") }
+}
+EOF
+log "Edition: $EDITION; still to install: ${#PENDING_APT[@]} packages, ${#PENDING_FLATPAK[@]} apps"
+progress 88
+
+# >>> iris-fetch (scripts/test-iris.sh runs these functions on their own)
+IRIS_PROTO='=https'
+# iris_fetch URL DEST SIZE SHA256: downloads to DEST.part, carrying on after a broken
+# connection, and gives it its name only with this size and checksum.
+# (Called from an "if", where set -e is off: every step checks itself.)
+iris_fetch() {
+  local url=$1 dest=$2 size=$3 sha=$4 part=$2.part try pid have sum
+  for try in 1 2 3; do
+    have=$(stat -c %s "$part" 2>/dev/null || echo 0)
+    if ((have > size)); then
+      rm -f "$part"
+      have=0
+    fi
+    if ((have < size)); then
+      curl --fail --location --silent --show-error --proto "$IRIS_PROTO" --proto-redir "$IRIS_PROTO" \
+        --connect-timeout 30 --speed-limit 1024 --speed-time 60 --continue-at - --output "$part" -- "$url" &
+      pid=$!
+      # curl has no machine-readable progress: the size of the file is it
+      while kill -0 "$pid" 2>/dev/null; do
+        sleep 1
+        have=$(stat -c %s "$part" 2>/dev/null || echo 0)
+        echo "@@IRIS $((have * 100 / size))"
+      done
+      if ! wait "$pid"; then log "  the download stopped (try $try of 3)"; fi
+      have=$(stat -c %s "$part" 2>/dev/null || echo 0)
+    fi
+    if ((have == size)); then
+      sum=$(sha256sum "$part" | cut -d' ' -f1)
+      if [[ $sum == "$sha" ]]; then
+        mv "$part" "$dest" || return 1
+        return 0
+      fi
+      log "  checksum mismatch: the file is thrown away"
+      rm -f "$part"
+    fi
+  done
+  return 1
+}
+
+# iris_install ROOT: llama.cpp and the chosen model into ROOT, as LitheOS expects them
+iris_install() {
+  local root=$1 free need archive
+  mkdir -p "$root/models" "$root/runtime" || return 1
+  free=$(df --output=avail -B1 "$root" | tail -1 | tr -d ' ')
+  # the model, the runtime unpacked, and 2 GiB to spare
+  need=$((IRIS_MODEL_SIZE + IRIS_RUNTIME_SIZE * 5 + 2147483648))
+  if ((free < need)); then
+    log "  not enough room on the disk for $IRIS_MODEL"
+    return 1
+  fi
+  log "Downloading the inference runtime (llama.cpp $IRIS_RUNTIME_VERSION)"
+  archive=$root/runtime/llama-$IRIS_RUNTIME_VERSION.tar.gz
+  iris_fetch "$IRIS_RUNTIME_URL" "$archive" "$IRIS_RUNTIME_SIZE" "$IRIS_RUNTIME_SHA256" || return 1
+  tar -xzf "$archive" -C "$root/runtime" --no-same-owner || return 1
+  rm -f "$archive"
+  [[ -x $root/runtime/llama-$IRIS_RUNTIME_VERSION/llama-server ]] || return 1
+  log "Downloading $IRIS_MODEL ($((IRIS_MODEL_SIZE / 1000000)) MB)"
+  iris_fetch "$IRIS_MODEL_URL" "$root/models/$IRIS_MODEL_FILE" "$IRIS_MODEL_SIZE" "$IRIS_MODEL_SHA256" || return 1
+  cat >"$root/manifest.json" <<EOF || return 1
+{
+  "models": [
+    { "tier": "$IRIS_MODEL", "file": "$IRIS_MODEL_FILE", "size": $IRIS_MODEL_SIZE, "sha256": "$IRIS_MODEL_SHA256", "installedAt": "$(date -u +%FT%TZ)" }
+  ]
+}
+EOF
+}
+# <<< iris-fetch
+
+step 4
+iris_root=$TARGET/var/lib/lithe/iris
+if ((IRIS_PULSE)); then log "Iris Pulse: on"; else log "Iris Pulse: off (Settings → Iris AI turns it on)"; fi
+if [[ $EDITION != light ]]; then mkdir -p "$iris_root/models"; fi
+if ((IRIS == 0)); then
+  log "Iris AI: not chosen; nothing to download"
+elif ((SECURITY_LEVEL >= 4)); then
+  log "Iris AI: security level $SECURITY_LEVEL keeps Iris off the network; no model is downloaded"
+elif ((IRIS_DOWNLOAD == 0)); then
+  log "Iris AI: no model chosen; Settings → Iris AI downloads one"
+elif iris_install "$iris_root"; then
+  log "Iris AI: $IRIS_MODEL is installed and its checksum verified"
+else
+  log "WARNING: Iris's download didn't finish. Settings → Iris AI carries on where it stopped."
+fi
+progress 89
+
+# ---------------------------------------------------------------- 5. the system's settings
+
+step 5
+log "Configuring the system"
+root_uuid=$(blkid -s UUID -o value "$ROOT")
+{
+  echo "# /etc/fstab (written by the LitheOS installer)"
+  echo "UUID=$root_uuid / ext4 errors=remount-ro 0 1"
+  if [[ -n $ESP ]]; then echo "UUID=$(blkid -s UUID -o value "$ESP") /boot/efi vfat umask=0077 0 1"; fi
+} >"$TARGET/etc/fstab"
+
+echo "$HOST" >"$TARGET/etc/hostname"
+cat >"$TARGET/etc/hosts" <<EOF
+127.0.0.1	localhost
+127.0.1.1	$HOST
+::1	localhost ip6-localhost ip6-loopback
+ff02::1	ip6-allnodes
+ff02::2	ip6-allrouters
+EOF
+
+ln -sf "/usr/share/zoneinfo/$TZONE" "$TARGET/etc/localtime"
+echo "$TZONE" >"$TARGET/etc/timezone"
+
+if [[ -f $TARGET/etc/locale.gen ]]; then
+  sed -i "s/^# *\($LOCALE UTF-8\)/\1/" "$TARGET/etc/locale.gen"
+  grep -q "^$LOCALE UTF-8" "$TARGET/etc/locale.gen" || echo "$LOCALE UTF-8" >>"$TARGET/etc/locale.gen"
+  run chroot "$TARGET" locale-gen || log "locale-gen failed (the system keeps English)"
+fi
+echo "LANG=$LOCALE" >"$TARGET/etc/default/locale"
+
+cat >"$TARGET/etc/default/keyboard" <<EOF
+XKBMODEL="pc105"
+XKBLAYOUT="$KB_LAYOUT"
+XKBVARIANT="$KB_VARIANT"
+XKBOPTIONS=""
+BACKSPACE="guess"
+EOF
+
+log "Removing the live system's tools"
+live_pkgs=()
+for p in live-boot live-boot-initramfs-tools live-config live-config-systemd live-config-sysvinit live-tools; do
+  if in_target dpkg -s "$p" >/dev/null 2>&1; then live_pkgs+=("$p"); fi
+done
+if ((${#live_pkgs[@]})); then run chroot "$TARGET" apt-get purge -y "${live_pkgs[@]}"; fi
+progress 90
+
+log "Creating the account $USERNAME"
+run chroot "$TARGET" useradd -m -s /bin/bash -c "$REALNAME" "$USERNAME"
+# systemd-journal: Settings → Diagnostics reads the system log
+for g in sudo audio video plugdev netdev bluetooth lpadmin scanner cdrom dialout users systemd-journal i2c; do
+  if in_target getent group "$g" >/dev/null; then in_target usermod -aG "$g" "$USERNAME"; fi
+done
+log "Setting the password (it is never written to the log)"
+printf '%s:%s\n' "$USERNAME" "$PASSWORD" | in_target chpasswd
+in_target passwd -l root >/dev/null
+unset PASSWORD
+
+# Sign-in: tty1 logs the user in and starts LitheOS, which starts locked: the lock screen is
+# the login screen (system/surfaces/lock.ts). Other consoles ask for the password as usual.
+mkdir -p "$TARGET/etc/systemd/system/getty@tty1.service.d"
+cat >"$TARGET/etc/systemd/system/getty@tty1.service.d/lithe-autologin.conf" <<EOF
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin $USERNAME --noclear %I \$TERM
+EOF
+home=$TARGET/home/$USERNAME
+cat >>"$home/.bash_profile" <<'EOF'
+# LitheOS: the desktop on the first console
+if [ -z "$DISPLAY" ] && [ "$(tty)" = /dev/tty1 ]; then exec startx; fi
+EOF
+# The settings chosen while trying LitheOS and in the installer (look, dock, language...),
+# with the pictures they use: LitheOS prepared this folder for the new home.
+if [[ -n $SETTINGS_DIR && -d $SETTINGS_DIR ]]; then
+  log "Carrying over the settings: $(cd "$SETTINGS_DIR" && find . -type f | sed 's|^\./||' | tr '\n' ' ')"
+  if ! cp -a "$SETTINGS_DIR"/. "$home"/; then log "WARNING: copying the settings failed; LitheOS starts with its defaults"; fi
+else
+  log "WARNING: no settings to carry over ($SETTINGS_DIR)"
+fi
+in_target chown -R "$USERNAME:$USERNAME" "/home/$USERNAME"
+# Iris's models belong to the user, so Settings can add and delete them without a password
+if [[ -d $TARGET/var/lib/lithe/iris ]]; then in_target chown -R "$USERNAME:$USERNAME" /var/lib/lithe/iris; fi
+mkdir -p "$TARGET/etc/lithe"
+date -u +%FT%TZ >"$TARGET/etc/lithe/installed"
+
+# The Wi-Fi networks joined while trying LitheOS, with their passwords, so the installed system
+# connects by itself. Saved for everyone (a profile tied to the live user "lithe" would never
+# connect), readable by root only, as NetworkManager wants.
+nm_dir=$TARGET/etc/NetworkManager/system-connections
+mkdir -p "$nm_dir"
+while IFS= read -r f; do
+  if [[ -n $f ]]; then
+    out=$nm_dir/$(basename "$f")
+    grep -vE '^(permissions|interface-name|mac-address|seen-bssids)=' "$f" >"$out" || true
+    chown root:root "$out"
+    chmod 600 "$out"
+    log "Kept the Wi-Fi network $(sed -n 's/^id=//p' "$f" | head -1)"
+  fi
+done < <(wifi_profiles)
+
+# automatic system snapshots (Timeshift), if chosen and Timeshift is there
+if [[ -n $SNAPSHOTS ]] && in_target which timeshift >/dev/null 2>&1; then
+  every=${SNAPSHOTS%%:*}
+  keep=${SNAPSHOTS##*:}
+  log "System snapshots: $every, keeping $keep"
+  mkdir -p "$TARGET/etc/timeshift"
+  flag() { [[ $every == "$1" ]] && echo true || echo false; }
+  cat >"$TARGET/etc/timeshift/timeshift.json" <<EOF
+{
+  "backup_device_uuid" : "$(blkid -s UUID -o value "$ROOT")",
+  "parent_device_uuid" : "",
+  "do_first_run" : "false",
+  "btrfs_mode" : "false",
+  "include_btrfs_home_for_backup" : "false",
+  "include_btrfs_home_for_restore" : "false",
+  "stop_cron_emails" : "true",
+  "schedule_monthly" : "$(flag monthly)",
+  "schedule_weekly" : "$(flag weekly)",
+  "schedule_daily" : "$(flag daily)",
+  "schedule_hourly" : "$(flag hourly)",
+  "schedule_boot" : "$(flag boot)",
+  "count_monthly" : "$keep",
+  "count_weekly" : "$keep",
+  "count_daily" : "$keep",
+  "count_hourly" : "$keep",
+  "count_boot" : "$keep",
+  "exclude" : [ "/home/$USERNAME/**", "/root/**" ],
+  "exclude-apps" : []
+}
+EOF
+  cat >"$TARGET/etc/cron.d/timeshift-hourly" <<'EOF'
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+0 * * * * root timeshift --check --scripted
+EOF
+  if [[ $every == boot ]]; then
+    cat >"$TARGET/etc/cron.d/timeshift-boot" <<'EOF'
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+@reboot root sleep 10m && timeshift --create --scripted --tags B
+EOF
+  fi
+fi
+
+log "Preparing the first start (initramfs)"
+run chroot "$TARGET" update-initramfs -c -k all || run chroot "$TARGET" update-initramfs -u -k all
+progress 93
+
+# The security level chosen in the installer, written into the new system by the same program
+# that applies it later (it only touches files and service links: nothing in the running
+# system). What only exists while a system runs is applied at its first start. After the
+# initramfs, so a level's blocked drivers don't end up inside it.
+log "Applying security level $SECURITY_LEVEL"
+sec=/usr/local/sbin/lithe-security
+if [[ ! -x $TARGET$sec ]]; then fail "this system image can't apply security levels ($sec is missing): the ISO is too old"; fi
+run chroot "$TARGET" "$sec" install "$SECURITY_LEVEL"
+if grep -qE '"state": "(failed|unavailable)"' "$TARGET/var/lib/lithe/security-status.json"; then
+  log "WARNING: parts of security level $SECURITY_LEVEL could not be set up (see the @@PART lines above); Settings → Privacy & Security shows which"
+fi
+progress 94
+
+# ---------------------------------------------------------------- 6. boot loader
+
+step 6
+mkdir -p "$TARGET/etc/default/grub.d"
+cat >"$TARGET/etc/default/grub.d/lithe.cfg" <<'EOF'
+GRUB_DISTRIBUTOR="LitheOS"
+GRUB_TIMEOUT=2
+GRUB_CMDLINE_LINUX_DEFAULT="quiet"
+EOF
+if [[ $FIRMWARE == uefi ]]; then
+  log "Installing GRUB (UEFI)"
+  sb=()
+  if [[ -e $TARGET/usr/lib/shim/shimx64.efi.signed ]]; then sb=(--uefi-secure-boot); fi
+  run chroot "$TARGET" grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=LitheOS "${sb[@]}" --recheck
+  # also the fallback path, for firmware that forgets boot entries (VirtualBox among them)
+  run chroot "$TARGET" grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable "${sb[@]}"
+else
+  log "Installing GRUB (BIOS) on $DISK"
+  run chroot "$TARGET" grub-install --target=i386-pc --recheck "$DISK"
+fi
+run chroot "$TARGET" update-grub
+
+# /etc/resolv.conf of the new system: NetworkManager's own file, as a link (10-dns-symlink.conf
+# says the same). A plain or empty file left by the package steps above would mean no DNS.
+# Only the new system's: the live system's own file is still in use here.
+rm -f "$TARGET/etc/resolv.conf"
+ln -sf /run/NetworkManager/resolv.conf "$TARGET/etc/resolv.conf"
+progress 98
+
+log "LitheOS is installed on $DISK."
+mkdir -p "$TARGET/var/log"
+cp "$LOG" "$TARGET/var/log/lithe-install.log" 2>/dev/null || true
+sync
+progress 100
+trap - EXIT
+cleanup
+echo "@@DONE"

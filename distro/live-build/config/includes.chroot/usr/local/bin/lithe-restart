@@ -1,0 +1,3 @@
+#!/bin/sh
+# Restarts LitheOS (the session loop starts it again; in dev mode with the newest code).
+pkill -f '^/opt/litheos/electron/electron ' || true
