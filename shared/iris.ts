@@ -366,7 +366,8 @@ export type IrisToolCall =
   | { tool: 'file.delete'; path: string }
   | { tool: 'shell.exec'; command: string }
   | { tool: 'service.restart'; service: IrisService }
-  | { tool: 'desktop.set'; setting: IrisDesktopSetting; value: string };
+  | { tool: 'desktop.set'; setting: IrisDesktopSetting; value: string }
+  | { tool: 'desktop.get' };
 
 /** Who asked: Iris Pulse, or an LLM tier. */
 export type IrisEngine = 'iris-pulse' | IrisTierId;
@@ -438,8 +439,10 @@ export interface IrisModelList {
     panels: number;
   };
   models: IrisModel[];
-  /** The selected tier, if installed; '' = Iris Pulse only. */
+  /** The selected tier, if installed; '' = Iris Pulse only. With Iris Auto: the tier it last chose (the lightest downloaded one before the first answer). */
   selected: IrisTierId | '';
+  /** Iris Auto is the choice: each message goes to the tier that suits it. */
+  auto: boolean;
   recommended: IrisTierId | null;
   hardware: IrisHardware;
 }
@@ -547,6 +550,8 @@ export interface IrisCard {
   reply?: string;
   /** What the tool printed or read. */
   output?: string;
+  /** The function call the model made (kept to send earlier tool use back as real tool calls, never as text). */
+  fn?: { name: string; args: string };
 }
 
 export type IrisMessageError = 'no-model' | 'off' | 'disabled' | 'gaming' | 'failed' | 'empty' | 'timeout';
@@ -558,6 +563,8 @@ export interface IrisMessage {
   text: string;
   /** Who answered. */
   engine?: IrisEngine;
+  /** Iris Auto chose the engine. */
+  auto?: boolean;
   attachments?: IrisAttachment[];
   cards?: IrisCard[];
   status?: 'streaming' | 'done' | 'error' | 'stopped';

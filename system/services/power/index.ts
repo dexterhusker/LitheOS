@@ -5,7 +5,7 @@ import type { PowerState } from '../../../shared/ipc';
 import { call, getAll, getSystemBus, onSignals } from '../../dbus';
 import { useFakes } from '../../env';
 import { clamp, isNum, on, topic } from '../../hub';
-import { setProfile, startPowerExtras } from './extras';
+import { activeProfile, setProfile, startPowerExtras } from './extras';
 
 /**
  * Power: shut down / restart / sleep (systemd-logind), battery (UPower), screen brightness
@@ -146,6 +146,7 @@ class FakePower implements PowerBackend {
 let backendRef: PowerBackend | null = null;
 /** The screen's backlight 0-1 (auto-brightness, dimming when idle). */
 export const setScreenBrightness = (v: number): void => backendRef?.setBrightness(v);
+export const getPowerProfile = (): string | null => activeProfile();
 export const setPowerProfile = (name: string): Promise<boolean> => setProfile(name);
 export const getPowerState =(): PowerState => state.get();
 export const onPowerChange = (cb: (s: PowerState) => void) => state.onChange(cb);

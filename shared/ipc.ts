@@ -1445,7 +1445,7 @@ export interface LitheAPI {
     routeFast: (text: string, dryRun?: boolean, source?: IrisSource) => Promise<IrisRouteResult>;
     listModels: () => Promise<IrisModelList>;
     /** '' = Iris Pulse only. A downloaded tier is loaded at once; others are unloaded. */
-    switchModel: (tier: IrisTierId | '') => Promise<IrisResult>;
+    switchModel: (tier: IrisTierId | '' | 'auto') => Promise<IrisResult>;
     /** Ends llama-server: the model's memory (the card's too) is free at once. Iris stays ready; the next message loads it again. */
     unload: () => Promise<IrisResult>;
     /** A language model, or a speech model ('whisper-…'). */

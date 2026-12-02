@@ -67,6 +67,8 @@ export interface ToolHost {
   restartService(service: IrisService): Promise<AdminResult>;
   /** Accent colour, keyboard layout, text size, power profile: through the service that owns each. False: it didn't take. */
   setDesktop(setting: IrisDesktopSetting, value: string): Promise<boolean>;
+  /** The desktop settings as they are now (theme, accent, keyboard, text_scale, power_profile, night_light, do_not_disturb, volume, brightness): name → value. */
+  snapshot(): Record<string, string>;
 }
 
 export interface ConfirmRequest {
@@ -92,7 +94,7 @@ export type Assessment =
   | { ok: true; ask: boolean; granted: boolean; file: string | null };
 
 /** Tools that only read and compute: they may run to show a result as it is typed. */
-const READ_ONLY = new Set<IrisToolCall['tool']>(['math', 'convert', 'telemetry', 'security.status']);
+const READ_ONLY = new Set<IrisToolCall['tool']>(['math', 'convert', 'telemetry', 'security.status', 'desktop.get']);
 
 export interface ToolContext {
   host: ToolHost;
@@ -132,6 +134,7 @@ export function validCall(raw: unknown): IrisToolCall | null {
         : null;
     case 'security.status':
     case 'timer.cancel':
+    case 'desktop.get':
       return { tool: c.tool };
     case 'telemetry':
       return one(IRIS_METRICS, c.metric) ? { tool: 'telemetry', metric: c.metric } : null;
@@ -345,6 +348,8 @@ export class ToolRunner {
         return this.t('iris.ask.shell');
       case 'service.restart':
         return this.t('iris.ask.service', { name: call.service });
+      case 'desktop.get':
+        return this.t('iris.do.desktopGet');
       case 'desktop.set':
         return this.t('iris.do.desktop', { what: this.t(`iris.desktop.${call.setting}`), value: call.value });
     }
@@ -459,10 +464,12 @@ export class ToolRunner {
         if (now === null) return no('iris.reply.unavailable', { what: this.t(`iris.thing.${call.target}`) });
         const on = call.value === 'toggle' ? !now : call.value;
         if (!(await host.setSwitch(call.target, on))) return no();
-        if (call.target === 'dark') return ok(on ? 'iris.reply.dark' : 'iris.reply.light');
-        if (call.target === 'mute') return ok(on ? 'iris.reply.muted' : 'iris.reply.unmuted');
-        if (call.target === 'nightlight' && on && host.nightLightScheduled()) return ok('iris.reply.nightlight.scheduled');
-        return ok(on ? 'iris.reply.on' : 'iris.reply.off', { what: this.t(`iris.thing.${call.target}`) });
+        // every change says what it was before, so a later "put it back" has the true old value
+        const was = (o: Outcome): Outcome => (now === on ? o : { ...o, reply: `${o.reply} ${this.t('iris.reply.was', { old: call.target === 'dark' ? this.t(now ? 'iris.theme.dark' : 'iris.theme.light') : this.t(now ? 'iris.state.on' : 'iris.state.off') })}` });
+        if (call.target === 'dark') return was(ok(on ? 'iris.reply.dark' : 'iris.reply.light'));
+        if (call.target === 'mute') return was(ok(on ? 'iris.reply.muted' : 'iris.reply.unmuted'));
+        if (call.target === 'nightlight' && on && host.nightLightScheduled()) return was(ok('iris.reply.nightlight.scheduled'));
+        return was(ok(on ? 'iris.reply.on' : 'iris.reply.off', { what: this.t(`iris.thing.${call.target}`) }));
       }
       case 'volume':
       case 'brightness': {
@@ -470,7 +477,8 @@ export class ToolRunner {
         if (now === null) return no('iris.reply.unavailable', { what: this.t(`iris.thing.${call.tool}`) });
         const wanted = call.relative ? now + call.percent / 100 : call.percent / 100;
         const set = host.setLevel(call.tool, Math.max(0, wanted));
-        return ok(`iris.reply.${call.tool}`, { value: Math.round(set * 100) });
+        const done = ok(`iris.reply.${call.tool}`, { value: Math.round(set * 100) });
+        return { ...done, reply: `${done.reply} ${this.t('iris.reply.was', { old: `${Math.round(now * 100)}%` })}` };
       }
       case 'media': {
         const r = await host.media(call.command);
@@ -547,9 +555,16 @@ export class ToolRunner {
         if (r.ok) return ok('iris.reply.service', { name: call.service });
         return r.error === 'cancelled' ? { ok: false, cancelled: true, reply: this.t('iris.reply.cancelled') } : { ...no(), output: r.message };
       }
+      case 'desktop.get': {
+        const all = host.snapshot();
+        return { ok: true, reply: this.t('iris.reply.desktopGet'), output: Object.entries(all).map(([k, v]) => `${k}: ${v}`).join('\n') };
+      }
       case 'desktop.set': {
-        const vars = { what: this.t(`iris.desktop.${call.setting}`), value: call.value };
-        return (await host.setDesktop(call.setting, call.value)) ? ok('iris.reply.desktop', vars) : no('iris.reply.unavailable', { what: vars.what });
+        const before = host.snapshot()[call.setting];
+        const vars = { what: this.t(`iris.desktop.${call.setting}`), value: call.value, old: before ?? '' };
+        if (!(await host.setDesktop(call.setting, call.value))) return no('iris.reply.unavailable', { what: vars.what });
+        // the old value comes first: it is what "put it back" needs
+        return ok(before === undefined ? 'iris.reply.desktop' : before === call.value ? 'iris.reply.desktop.same' : 'iris.reply.desktop.from', vars);
       }
     }
   }

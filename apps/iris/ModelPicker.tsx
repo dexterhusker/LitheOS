@@ -14,7 +14,8 @@ const k = (s: string) => s as TranslationKey;
 /** "Iris Prism • GPU ready", or "Iris Pulse • Fast path only" without a model. */
 function pillText(s: IrisState): { name: string; status: string; busy: boolean } {
   if (!s.selected) return { name: 'Iris Pulse', status: t(s.pulse.active ? 'iris.pill.pulseOnly' : 'iris.pill.off'), busy: false };
-  const name = irisTierInfo(s.selected).name;
+  // Iris Auto shows the tier it chose: "Iris Auto · Spark"
+  const name = s.auto ? `Iris Auto · ${irisTierInfo(s.selected).name.replace(/^Iris /, '')}` : irisTierInfo(s.selected).name;
   const { llm } = s;
   if (!llm.allowed || !llm.enabled) return { name, status: t('iris.pill.off'), busy: false };
   if (llm.suspended) return { name, status: t('iris.pill.paused'), busy: false };
@@ -108,7 +109,7 @@ export function ModelPicker({ state: s, onManage }: { state: IrisState; onManage
     setError(null);
     void fn().then((r) => !r.ok && setError(r.message ?? t(k(`settings.iris.error.${r.error}`))));
   };
-  const choose = (tier: IrisTierId | '') => {
+  const choose = (tier: IrisTierId | '' | 'auto') => {
     // a zero-token request warms the model up while the question is typed (services/iris/router)
     act(() => lithe.iris.switchModel(tier));
     setOpen(false);
@@ -133,6 +134,17 @@ export function ModelPicker({ state: s, onManage }: { state: IrisState; onManage
       {s.selected && <UnloadButton state={s} />}
       {open && (
         <div role="menu" className="absolute left-0 top-9 z-[60] max-h-[70vh] w-[380px] overflow-y-auto rounded-md border border-line-strong bg-popup-solid p-1.5 shadow-panel">
+          {!s.llm.light && (
+            <div className="flex items-center">
+              <Choice selected={s.auto} disabled={!s.llm.allowed || !s.models.some((m) => m.installed)} onClick={() => choose('auto')}>
+                <span className="block text-[13px] font-medium">Iris Auto</span>
+                <span className="block text-[11px] text-muted">{t('iris.auto.desc')}</span>
+                <span className="mt-0.5 flex flex-wrap gap-1.5">
+                  <Badge tone="accent">{t('iris.auto.badge')}</Badge>
+                </span>
+              </Choice>
+            </div>
+          )}
           <div className="flex items-center">
             <Choice selected={!s.selected} disabled={!s.policy.enabled} onClick={() => choose('')}>
               <span className="block text-[13px] font-medium">Iris Pulse</span>
@@ -147,7 +159,7 @@ export function ModelPicker({ state: s, onManage }: { state: IrisState; onManage
               const d = s.download?.tier === m.id ? s.download : null;
               return (
                 <div key={m.id} className="flex items-center gap-1.5">
-                  <Choice selected={s.selected === m.id} disabled={!m.installed || !s.llm.allowed} onClick={() => choose(m.id)}>
+                  <Choice selected={s.selected === m.id && !s.auto} disabled={!m.installed || !s.llm.allowed} onClick={() => choose(m.id)}>
                     <span className="block text-[13px] font-medium">{info.name}</span>
                     <span className="block text-[11px] text-muted">{info.base}</span>
                     <span className="mt-0.5 flex flex-wrap items-center gap-1.5">

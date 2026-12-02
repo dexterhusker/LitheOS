@@ -428,6 +428,7 @@ function fakeHost(home: string): ToolHost & { did: string[] } {
     shell: async (c) => (did.push(`shell ${c}`), { code: 0, output: 'ok' }),
     restartService: async (s) => (did.push(`service ${s}`), { ok: true }),
     setDesktop: async (s, v) => (did.push(`desktop ${s} ${v}`), true),
+    snapshot: () => ({ theme: 'light', accent: 'blue', keyboard: 'es', text_scale: '1', power_profile: 'balanced' }),
   };
 }
 

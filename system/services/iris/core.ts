@@ -1,3 +1,4 @@
+import { classify, pickTier, type Complexity, type PromptFacts } from './auto';
 import { rmSync, statfsSync } from 'node:fs';
 import path from 'node:path';
 import {
@@ -164,10 +165,28 @@ export class IrisCore {
     return this.gpuAvailable && s.compute !== 'cpu' && s.context !== 'cpu';
   }
 
-  /** The chosen tier, when it is on this computer. */
+  /** Iris Auto is the choice, and there is a model to route to. */
+  get auto(): boolean {
+    return this.d.settings().model === 'auto' && this.d.store.installed().length > 0;
+  }
+
+  /** The tier Iris Auto chose last; '' until the first answer. */
+  private autoTier: IrisTierId | '' = '';
+
+  /** The chosen tier, when it is on this computer. With Iris Auto: the tier it last chose (before the first answer, the lightest downloaded one). */
   selected(): IrisTierId | '' {
     const m = this.d.settings().model;
-    return m && this.d.store.installed().includes(m) ? m : '';
+    const installed = this.d.store.installed();
+    if (m === 'auto') {
+      if (this.autoTier && installed.includes(this.autoTier)) return this.autoTier;
+      return pickTier('light', installed, this.d.hardware(), this.useGpu) ?? '';
+    }
+    return m && installed.includes(m) ? m : '';
+  }
+
+  /** The desktop settings as they are now (also in the model's system prompt). */
+  desktopSettings(): Record<string, string> {
+    return this.d.host.snapshot();
   }
 
   private get light(): boolean {
@@ -249,7 +268,8 @@ export class IrisCore {
     const selected = this.selected();
     if (selected !== this.seen.selected) {
       this.seen.selected = selected;
-      if (this.router.listening) this.warm(selected);
+      // (Iris Auto changes it itself with each message and loads on demand)
+      if (this.router.listening && !this.auto) this.warm(selected);
     }
     this.emit();
   }
@@ -292,7 +312,7 @@ export class IrisCore {
   /** IrisAI was opened: the chosen model starts loading, if it isn't there already. */
   reopen(): void {
     const tier = this.selected();
-    if (!tier || !this.llmAllowed || !this.d.settings().llm || !this.router.listening) return;
+    if (!tier || this.auto || !this.llmAllowed || !this.d.settings().llm || !this.router.listening) return;
     if (this.router.loaded().includes(tier) || this.router.loading() === tier) return;
     this.warm(tier);
   }
@@ -345,6 +365,7 @@ export class IrisCore {
         residency: loaded.includes(t.id) ? 'loaded' : loading === t.id ? 'loading' : 'unloaded',
       })),
       selected: this.selected(),
+      auto: this.auto,
       recommended,
       hardware: hw,
     };
@@ -450,11 +471,24 @@ export class IrisCore {
   }
 
   /** Why no model can answer right now, or the tier that would. `smallest`: for quick questions. */
-  chatTier(smallest: boolean): { tier: IrisTierId } | { error: 'disabled' | 'no-model' | 'off' } {
+  chatTier(smallest: boolean, prompt?: { text: string } & PromptFacts): { tier: IrisTierId; auto?: Complexity } | { error: 'disabled' | 'no-model' | 'off' } {
     if (!this.llmAllowed) return { error: 'disabled' };
     const installed = this.d.store.installed();
     if (!installed.length) return { error: 'no-model' };
     if (!this.d.settings().llm) return { error: 'off' };
+    // Iris Auto: only what is downloaded, the one that suits this message; the router ends the
+    // model in memory before loading another (never two on the card)
+    if (this.auto && !smallest && prompt) {
+      const complexity = classify(prompt.text, prompt);
+      const picked = pickTier(complexity, installed, this.d.hardware(), this.useGpu);
+      if (!picked) return { error: 'no-model' };
+      if (picked !== this.autoTier) {
+        this.autoTier = picked;
+        this.seen.selected = picked;
+        this.emit();
+      }
+      return { tier: picked, auto: complexity };
+    }
     const tier = smallest ? installed[0]! : this.selected();
     return tier ? { tier } : { error: 'no-model' };
   }
@@ -497,21 +531,26 @@ export class IrisCore {
   // ------------------------------------------------------------------ models
 
   async switchModel(tier: unknown): Promise<IrisResult> {
-    if (tier !== '' && !isIrisTier(tier)) return { ok: false, error: 'unknown-tier' };
+    if (tier !== '' && tier !== 'auto' && !isIrisTier(tier)) return { ok: false, error: 'unknown-tier' };
     if (tier !== '') {
       if (!this.llmAllowed) return { ok: false, error: 'disabled' };
-      if (!this.d.store.installed().includes(tier)) return { ok: false, error: 'not-installed' };
+      if (tier === 'auto' ? !this.d.store.installed().length : !this.d.store.installed().includes(tier)) return { ok: false, error: 'not-installed' };
     }
-    this.seen.selected = tier;
+    this.autoTier = '';
     this.d.updateSettings({ model: tier });
+    this.seen.selected = this.selected();
     this.note('model.switch', tier || 'iris-pulse');
     // choosing a model in the picker is asking for Iris AI: start its runtime if it was off
     if (tier !== '' && !this.d.settings().llm) {
       this.d.updateSettings({ llm: true });
       await this.reconcile();
     }
-    // pre-warm the choice; whatever else was in memory leaves at once
-    if (this.router.listening) this.warm(tier);
+    // pre-warm the choice; whatever else was in memory leaves at once. Iris Auto loads when a
+    // message shows which tier it needs (and ends the one in memory first)
+    if (this.router.listening) {
+      if (tier === 'auto') void this.router.unloadAll();
+      else this.warm(tier);
+    }
     this.emit();
     return { ok: true };
   }
@@ -701,11 +740,13 @@ export class IrisCore {
     }
     if (!isIrisTier(tier)) return { ok: false, error: 'unknown-tier' };
     await this.downloadTier(tier, 'cancel');
-    const was = this.selected() === tier;
+    const was = this.selected() === tier && !this.auto;
     await this.router.unload(tier);
     if (!this.d.store.remove(tier)) return { ok: false, error: 'failed' };
     this.note('model.delete', tier);
+    if (this.autoTier === tier) this.autoTier = '';
     // with the last one gone, Iris is Iris Pulse again; nothing else breaks
+    if (this.d.settings().model === 'auto' && !this.d.store.installed().length) this.d.updateSettings({ model: '' });
     if (was) {
       const next = this.d.store.installed()[0] ?? '';
       this.seen.selected = next;

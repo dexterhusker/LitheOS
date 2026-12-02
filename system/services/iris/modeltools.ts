@@ -58,6 +58,13 @@ const TOOLS: ToolDef[] = [
     required: ['command'],
   },
   {
+    name: 'get_desktop_settings',
+    needs: ['info'],
+    description: 'Read the desktop settings as they are right now: theme, accent colour, keyboard layout, text size, power profile, night light, do not disturb, volume, brightness. Use it before changing a setting back, or when unsure of the current value.',
+    properties: {},
+    required: [],
+  },
+  {
     name: 'set_desktop_setting',
     needs: ['ui_toggle', 'system_setting'],
     description:
@@ -162,6 +169,8 @@ export function toCall(name: string, argumentsJson: string, find: Finder): IrisT
         return { tool: 'shell.exec', command: a.command };
       case 'restart_service':
         return { tool: 'service.restart', service: a.service };
+      case 'get_desktop_settings':
+        return { tool: 'desktop.get' };
       case 'set_desktop_setting':
         return { tool: 'desktop.set', setting: a.setting, value: typeof a.value === 'string' ? a.value.trim().toLowerCase() : a.value };
       default:

@@ -510,8 +510,8 @@ export const SETTINGS = group({
     pulse: bool(true),
     /** The local model runtime and its endpoint. */
     llm: bool(false),
-    /** The chosen tier; '' = Iris Pulse only. */
-    model: oneOf(['', ...IRIS_TIER_IDS], ''),
+    /** The chosen tier; '' = Iris Pulse only; 'auto' = Iris Auto picks a downloaded tier for each message. */
+    model: oneOf(['', 'auto', ...IRIS_TIER_IDS], ''),
     /** Context window preset; 'cpu' keeps models off the graphics card. */
     context: oneOf(['default', 'long16', 'long32', 'cpu'], 'default'),
     /** Where models run: 'auto' = the graphics card when one is found, else the processor. The CPU / GPU switch in IrisAI sets 'cpu' or 'gpu'. */

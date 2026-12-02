@@ -22,6 +22,7 @@ import {
 import { translate, type Language, type TranslationKey } from '../../../shared/i18n';
 import type { IrisCore, IrisSettings } from './core';
 import { lineDiff } from './diff';
+import { assistantHistory, FAKE_TOOL_CORRECTION, looksLikeFakeTool, sizeOf, stripFakeTool, type ChatMessage } from './toolhistory';
 import { modelTools, permissionsPrompt, toCall } from './modeltools';
 import { categoryOf } from './tools';
 
@@ -81,10 +82,6 @@ interface ToolRequest {
   args: string;
 }
 
-type ChatMessage =
-  | { role: 'system' | 'user'; content: string }
-  | { role: 'assistant'; content: string; tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[] }
-  | { role: 'tool'; content: string; tool_call_id: string };
 
 const MAX_CONVERSATIONS = 60;
 const MAX_TEXT = 200_000;
@@ -308,7 +305,7 @@ export class IrisChat {
    * waits. A model's own ideas are asked about even where the policy wouldn't (above level 0,
    * and always when the request was spoken): text it was given may be steering it.
    */
-  private async act(turn: Turn, message: IrisMessage, call: IrisToolCall, engine: IrisEngine, source?: IrisSource, queued?: IrisCard): Promise<IrisToolResult> {
+  private async act(turn: Turn, message: IrisMessage, call: IrisToolCall, engine: IrisEngine, source?: IrisSource, queued?: IrisCard, fn?: { name: string; args: string }): Promise<IrisToolResult> {
     const { runner } = this.d.core;
     const assessed = runner.assess(call);
     const category = categoryOf(call);
@@ -319,6 +316,7 @@ export class IrisChat {
     const wantsCard = assessed.ok && (assessed.ask || (fromModel && category !== 'info' && (strict || source === 'voice')));
     // a card already on screen as "queued" (the model asked for several steps) is the one that runs
     const card: IrisCard = queued ?? { id: randomUUID(), tool: call.tool, title: runner.summary(call), detail: '', state: 'running' };
+    if (fn) card.fn = fn;
     card.detail = call.tool === 'shell.exec' ? call.command : assessed.ok && assessed.file ? assessed.file : '';
     card.state = 'running';
     if (call.tool === 'file.write' && assessed.ok && assessed.file) {
@@ -453,12 +451,14 @@ export class IrisChat {
       }
       return;
     }
-    const chosen = this.d.core.chatTier(!!opts.quick);
+    const facts = { attachments: user.attachments?.length ?? 0, attachedChars: (user.attachments ?? []).reduce((n, a) => n + (this.attached.get(a.id)?.length ?? 0), 0) };
+    const chosen = this.d.core.chatTier(!!opts.quick, { text: user.text, ...facts });
     if ('error' in chosen) {
       this.fail(answer, chosen.error);
       return;
     }
     answer.engine = chosen.tier;
+    if (chosen.auto) answer.auto = true;
     await this.converse(turn, answer, chosen.tier, opts);
   }
 
@@ -481,15 +481,31 @@ export class IrisChat {
         `Anything that needs root (installing packages, system services) cannot be done by you from here: say so and name the Settings page, or give the exact command for the user to run in their own Terminal. ` +
         `A file is saved exactly as you write it: nothing expands $(...), backticks or $VARIABLES inside it. To put system facts in a file, run the commands first, read their output, and write the real values. ` +
         `Today is ${new Date().toDateString()}.\n\n` +
-        permissionsPrompt(this.d.core.policyNow(), this.d.settings().perms),
+        permissionsPrompt(this.d.core.policyNow(), this.d.settings().perms) +
+        this.desktopPrompt(),
     };
+  }
+
+  /**
+   * The desktop's settings as they are at this moment, rebuilt for every request. A tool's result
+   * says what a setting was before; this says what everything is now, so "put it back" is exact.
+   */
+  private desktopPrompt(): string {
+    const now = this.d.core.desktopSettings();
+    const lines = Object.entries(now).map(([k, v]) => `- ${k}: ${v}`);
+    if (!lines.length) return '';
+    return (
+      '\n\n## Current desktop settings (live)\n' +
+      lines.join('\n') +
+      '\nThese are the real values right now. When the user asks to undo or restore a change, use the "before" value in the earlier tool result, or call get_desktop_settings if you are unsure. Never guess a setting.'
+    );
   }
 
   private history(c: IrisConversation, answer: IrisMessage, tier: IrisTierId): ChatMessage[] {
     const system = this.systemPrompt(tier);
     const turns: ChatMessage[] = c.messages
       .filter((m) => m !== answer && !(m.role === 'assistant' && m.status === 'error'))
-      .map((m): ChatMessage => {
+      .flatMap((m): ChatMessage[] => {
         if (m.role === 'user') {
           const files = (m.attachments ?? []).map((a) => {
             const body = this.attached.get(a.id);
@@ -497,16 +513,16 @@ export class IrisChat {
               ? `<attachment name=${JSON.stringify(a.label || a.kind)}>(no longer available)</attachment>`
               : `<attachment name=${JSON.stringify(a.label || a.kind)}>\n${body}\n</attachment>`;
           });
-          return { role: 'user', content: [...files, m.text].join('\n\n') };
+          return [{ role: 'user', content: [...files, m.text].join('\n\n') }];
         }
-        const did = (m.cards ?? []).map((card) => `[${card.title}: ${card.state}${card.reply ? `, ${card.reply}` : ''}]`);
-        return { role: 'assistant', content: [...did, m.text].join('\n').trim() || '…' };
+        // earlier tool use goes back as real tool calls and results, never as text to imitate
+        return assistantHistory(m);
       });
     // the oldest go first when it no longer fits; the new question always stays
     let room = BUDGET[this.d.settings().context] - system.content.length;
     const kept: ChatMessage[] = [];
     for (let i = turns.length - 1; i >= 0; i -= 1) {
-      room -= turns[i]!.content.length;
+      room -= sizeOf(turns[i]!);
       if (room < 0 && kept.length) break;
       kept.unshift(turns[i]!);
     }
@@ -517,6 +533,7 @@ export class IrisChat {
   private async converse(turn: Turn, answer: IrisMessage, tier: IrisTierId, opts: SendOptions): Promise<void> {
     const messages = this.history(turn.conversation, answer, tier);
     let shown = '';
+    let corrected = false;
     for (let round = 0; round < MAX_ROUNDS && !turn.abort.signal.aborted; round += 1) {
       // permissions can change while a long answer runs: the prompt follows them
       messages[0] = this.systemPrompt(tier);
@@ -534,6 +551,18 @@ export class IrisChat {
         return;
       }
       if (r.tokensPerSecond) this.speed = r.tokensPerSecond;
+      if (!r.calls.length && !turn.abort.signal.aborted && looksLikeFakeTool(raw)) {
+        // a model that prints "[Turn off Dark Mode: done, …]" has done nothing: say so once and ask again
+        if (tools.length && !corrected) {
+          corrected = true;
+          messages.push({ role: 'assistant', content: withoutThinking(raw) }, { role: 'user', content: FAKE_TOOL_CORRECTION });
+          answer.text = shown;
+          continue;
+        }
+        answer.text = stripFakeTool(answer.text);
+        if (!answer.text && !answer.cards?.length) this.fail(answer, 'empty');
+        return;
+      }
       if (!r.calls.length || turn.abort.signal.aborted) return;
       shown = answer.text;
       const calls = r.calls.slice(0, MAX_CALLS);
@@ -564,7 +593,7 @@ export class IrisChat {
             this.publish();
             content = 'Invalid request: nothing was done.';
           } else {
-            const result = await this.act(turn, answer, call, tier, opts.source, queue.get(c.id));
+            const result = await this.act(turn, answer, call, tier, opts.source, queue.get(c.id), { name: c.name, args: c.args });
             content = `${result.status}: ${result.reply}${result.output !== undefined ? `\n${result.output.slice(0, 12_000)}` : ''}`;
           }
           messages.push({ role: 'tool', tool_call_id: c.id, content });

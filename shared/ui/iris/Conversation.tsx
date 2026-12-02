@@ -153,7 +153,7 @@ function MessageView({ m, state, onOpen }: { m: IrisMessage; state: IrisState; o
       {m.engine && (
         <p className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-muted">
           <SparkleIcon size={12} />
-          {engineName(m.engine)}
+          {m.auto && isIrisTier(m.engine) ? `Iris Auto · ${irisTierInfo(m.engine).name.replace(/^Iris /, '')}` : engineName(m.engine)}
         </p>
       )}
       {m.cards?.map((card) => <CardView key={card.id} card={card} onOpen={onOpen} />)}

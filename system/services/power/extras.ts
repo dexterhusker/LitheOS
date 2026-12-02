@@ -127,6 +127,9 @@ async function readProfiles(): Promise<void> {
   }
 }
 
+/** The active power profile, or null when there is no power-profiles-daemon. */
+export const activeProfile = (): string | null => details.get().profile;
+
 /** Power Saver / Balanced / Performance, through power-profiles-daemon's D-Bus interface (no root). */
 export async function setProfile(name: string): Promise<boolean> {
   if (!details.get().profiles.includes(name)) return false;

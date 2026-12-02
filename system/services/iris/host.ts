@@ -16,7 +16,7 @@ import { readGpus } from '../graphics/telemetry';
 import { getMedia, mediaCommand } from '../media';
 import { getNetworkState, setWifiEnabled } from '../network';
 import { notify } from '../notifications';
-import { getPowerState, setPowerProfile, setScreenBrightness } from '../power';
+import { getPowerProfile, getPowerState, setPowerProfile, setScreenBrightness } from '../power';
 import { getSecurity } from '../security';
 import { getSettings, updateSettings } from '../settings';
 import type { RegistryItem } from './pulse/registry';
@@ -232,6 +232,26 @@ export const systemHost: ToolHost = {
   isProtected: (file) => isProtectedPath(file, path.join(DATA_HOME, 'Trash')) || Object.values(getPlaces()).includes(file),
   shell,
   restartService: (service) => adminHelper(['service', 'restart', service], 'admin.reason.iris'),
+  snapshot() {
+    const s = getSettings();
+    const a = getAudioState();
+    const p = getPowerState();
+    const accent = s.accent === 'graphite' ? 'slate' : s.accent === '#2aa5a0' ? 'teal' : s.accent;
+    const kb = s.keyboard?.layouts[0];
+    const out: Record<string, string> = {
+      theme: s.theme,
+      accent,
+      keyboard: kb ? `${kb.layout}${kb.variant ? `:${kb.variant}` : ''}` : 'system default',
+      text_scale: String(s.appearance.fontScale),
+      night_light: s.display.nightLight.enabled ? 'on' : 'off',
+      do_not_disturb: s.notifications.dnd ? 'on' : 'off',
+    };
+    const profile = getPowerProfile();
+    if (profile) out.power_profile = profile;
+    if (a.available) out.volume = `${Math.round(a.volume * 100)}%${a.muted ? ' (muted)' : ''}`;
+    if (p.brightness !== null && p.brightness !== undefined) out.brightness = `${Math.round(p.brightness * 100)}%`;
+    return out;
+  },
   async setDesktop(setting, value) {
     switch (setting) {
       case 'accent': {
