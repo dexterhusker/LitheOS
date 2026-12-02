@@ -88,6 +88,24 @@ check "'unknown' is a version" grep -q '"commit":"unknown"' "$APP/version.json"
 unset LITHE_ADM_TEST_ROOT
 refuses "running without root and without the test folder" bash "$H" update-deploy "$T/src" abcdef1
 
+# the git side: history, "is there an update", install and roll back, against real repositories
+echo "== the git logic (real repositories)"
+DEV="$HOME/lithe-dev"
+mkdir -p "$DEV"
+rsync -a --delete --exclude={node_modules,dist,dist-system,out,lithe-dev.txt} "$SRC/" "$DEV/"
+(
+  cd "$DEV" || exit 1
+  if [[ ! -d node_modules || package.json -nt node_modules/.installed ]]; then
+    npm install --no-audit --no-fund || exit 1
+    touch node_modules/.installed
+  fi
+  npx esbuild scripts/update-tests/main.ts --bundle --platform=node --format=cjs --target=node22 --log-level=warning --outfile="$T/git-tests.cjs" &&
+    node --test-reporter=spec "$T/git-tests.cjs" >"$T/git-tests.log" 2>&1
+)
+if [[ $? == 0 ]]; then ok; else no "git tests"; fi
+grep -E '✖|^ℹ (tests|pass|fail)' "$T/git-tests.log"
+if grep -q '✖' "$T/git-tests.log"; then sed -n '/failing tests/,$p' "$T/git-tests.log" | head -60; fi
+
 echo
 echo "$pass checks passed, $bad failed"
 [[ $bad == 0 ]]

@@ -559,13 +559,25 @@ export interface UpdatesState {
 /** Steps of installing a LitheOS update, in order. */
 export type LitheUpdatePhase = "idle" | "tools" | "pull" | "install" | "build" | "deploy" | "done" | "failed";
 
+/** One commit of the update repository (Version history). */
+export interface LitheCommit {
+  hash: string;
+  short: string;
+  subject: string;
+  /** ISO 8601. */
+  date: string;
+}
+
 /** Settings → Maintenance → Updates → LitheOS software: the installed build, its source checkout, and an update running. */
 export interface LitheUpdateState {
   installed: { version: string; commit: string | null; date: string | null };
   repo: { path: string; remote: string; exists: boolean; branch: string | null; head: string | null; dirty: boolean };
   tools: { git: boolean; node: boolean; npm: boolean };
-  check: { busy: boolean; at: number | null; behind: number; incoming: { hash: string; subject: string }[]; error: string | null };
-  job: { busy: boolean; phase: LitheUpdatePhase; log: string[]; error: string | null; needsHelper: boolean };
+  /** behind: commits the remote has beyond the installed build; updates are available only when it is above 0. */
+  check: { busy: boolean; at: number | null; behind: number; incoming: { hash: string; subject: string }[]; remoteHead: string | null; error: string | null };
+  /** Recent commits of origin/<branch>, newest first (read after a fetch; from the last fetch otherwise). */
+  history: LitheCommit[];
+  job: { busy: boolean; phase: LitheUpdatePhase; log: string[]; error: string | null; needsHelper: boolean; /** The commit being installed; null: the newest. */ target: string | null };
 }
 
 /** A Timeshift snapshot. Tags: O on demand, B boot, H hourly, D daily, W weekly, M monthly. */
@@ -1397,8 +1409,8 @@ export interface LitheAPI {
     refresh: () => Promise<void>;
     /** git fetch, then what the remote has that this checkout doesn't. */
     check: () => Promise<AdminResult>;
-    /** git pull, npm run build, copy to /opt/litheos/app (administrator), restart. Progress is in the topic. */
-    install: () => Promise<AdminResult>;
+    /** Only with newer commits on the remote (or `commit`: a commit of its history, other than the installed one): checks it out, npm run build, copies to /opt/litheos/app (administrator), restarts. Progress is in the topic. */
+    install: (commit?: string) => Promise<AdminResult>;
     /** The checkout's folder and its remote address; "" = the default (~/LitheOS) / none. */
     setRepo: (patch: { path?: string; remote?: string }) => Promise<AdminResult>;
     /** Restart LitheOS to run what was just installed. */

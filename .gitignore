@@ -26,3 +26,4 @@ runtime/
 Thumbs.db
 .DS_Store
 dist-system/ 
+/docs/

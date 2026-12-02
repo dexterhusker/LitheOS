@@ -44,6 +44,8 @@ import {
 } from '../../shared/iris';
 import { settingsDefaults } from '../../shared/settingsSchema';
 import { cleanTerminal, collectFile, collectFolder } from '../../system/services/iris/attachments';
+import { classify, pickTier } from '../../system/services/iris/auto';
+import { assistantHistory, looksLikeFakeTool, stripFakeTool } from '../../system/services/iris/toolhistory';
 import { AuditLedger } from '../../system/services/iris/audit';
 import { CHAT_WAIT, IrisChat, speakable, withoutThinking } from '../../system/services/iris/chat';
 import { lineDiff } from '../../system/services/iris/diff';
@@ -467,12 +469,12 @@ describe('tools', () => {
     assert.deepEqual(host.did, []);
     assert.deepEqual(asked, []);
     assert.ok(audit.every((e) => e.approval === 'blocked' && e.result === 'denied' && e.level === 3));
-    assert.equal((await r.run({ tool: 'volume', percent: 65, relative: false }, 'iris-pulse')).reply, 'Volume set to 65%.');
+    assert.equal((await r.run({ tool: 'volume', percent: 65, relative: false }, 'iris-pulse')).reply, 'Volume set to 65%. (before: 50%)');
     assert.equal((await r.run({ tool: 'app.launch', appId: 'lithe:terminal' }, 'iris-pulse')).reply, 'Opened Terminal.');
   });
   it('level 2: look and sound without asking; radios after a yes', async () => {
     const { r, host, asked, audit } = runner(2, ['deny', 'once', 'once']);
-    assert.equal((await r.run({ tool: 'switch', target: 'dark', value: true }, 'iris-pulse')).reply, 'Switched to Dark Mode.');
+    assert.equal((await r.run({ tool: 'switch', target: 'dark', value: true }, 'iris-pulse')).reply, 'Switched to Dark Mode. (before: light mode)');
     assert.equal(asked.length, 0);
     assert.equal((await r.run(wifiOff, 'iris-pulse')).status, 'cancelled');
     assert.ok(!host.did.includes('switch wifi false'));
@@ -1897,8 +1899,152 @@ describe('translations', () => {
     for (const lang of ['es', 'ca'] as const) {
       const t = runner(2, [], { lang: () => lang });
       const r = await t.r.run({ tool: 'volume', percent: 40, relative: false }, 'iris-pulse');
-      assert.equal(r.reply, translate(lang, 'iris.reply.volume', { value: 40 }));
+      assert.equal(r.reply, `${translate(lang, 'iris.reply.volume', { value: 40 })} ${translate(lang, 'iris.reply.was', { old: '50%' })}`);
       assert.notEqual(r.reply, translate('en', 'iris.reply.volume', { value: 40 }));
     }
+  });
+});
+
+describe('Iris Auto', () => {
+  after(() => Promise.all(openChats.splice(0).map((end) => end())));
+  const none = { attachments: 0, attachedChars: 0 };
+  it('sorts messages into light, standard and heavy, in three languages', () => {
+    for (const m of ['what is the capital of France', 'turn on dark mode', 'create text.txt', 'change the accent to purple', 'crea notas.txt', 'obre el terminal']) {
+      assert.equal(classify(m, none), 'light', m);
+    }
+    for (const m of ['create notes.txt and then open it', 'summarize the file I attached', 'comprueba el disco y luego borra los temporales', 'resumeix aquest text', '1. make a folder\n2. move the files into it']) {
+      assert.equal(classify(m, none), 'standard', m);
+    }
+    for (const m of ['refactor this function to be faster', 'debug this stack trace', 'depura este código', 'analitza aquest projecte sencer', 'explain:\n```js\nlet a = 1\n```']) {
+      assert.equal(classify(m, none), 'heavy', m);
+    }
+    assert.equal(classify('look at this', { attachments: 1, attachedChars: 200 }), 'standard');
+    assert.equal(classify('look at these', { attachments: 3, attachedChars: 200 }), 'heavy');
+    assert.equal(classify('look at this', { attachments: 1, attachedChars: 9000 }), 'heavy');
+  });
+  it('only ever picks a downloaded tier that this computer can run', () => {
+    const card8 = { ram: 16 * 1024 ** 3, vram: 8 * 1024 ** 3, gpu: 'test' };
+    const big = { ram: 64 * 1024 ** 3, vram: 48 * 1024 ** 3, gpu: 'test' };
+    const all = ['iris-1b', 'iris-5b', 'iris-13b', 'iris-27b'] as const;
+    // 8 GB of video memory: nothing above Iris Core fits, whatever is downloaded
+    assert.deepEqual((['light', 'standard', 'heavy'] as const).map((c) => pickTier(c, all, card8, true)), ['iris-1b', 'iris-5b', 'iris-5b']);
+    assert.deepEqual((['light', 'standard', 'heavy'] as const).map((c) => pickTier(c, all, big, true)), ['iris-1b', 'iris-5b', 'iris-27b']);
+    // not downloaded = never chosen
+    assert.equal(pickTier('heavy', ['iris-1b'], big, true), 'iris-1b');
+    assert.equal(pickTier('light', ['iris-5b'], big, true), 'iris-5b');
+    assert.equal(pickTier('standard', ['iris-1b', 'iris-13b'], big, true), 'iris-13b', 'between two equally near, the stronger');
+    assert.equal(pickTier('standard', ['iris-1b', 'iris-27b'], big, true), 'iris-1b', 'the nearer to Iris Core');
+    assert.equal(pickTier('light', [], big, true), null);
+    // nothing usable downloaded: the lightest there is, rather than nothing
+    assert.equal(pickTier('heavy', ['iris-27b'], card8, true), 'iris-27b');
+  });
+  it('answers each message with the tier it needs, ending the one in memory first', async () => {
+    const c = await chatWith(2, { installed: ['iris-1b', 'iris-5b', 'iris-13b'] });
+    assert.deepEqual(await c.core.switchModel('auto'), { ok: true });
+    assert.equal(c.box.settings.model, 'auto');
+    assert.equal(c.core.state().auto, true);
+    assert.equal(c.core.state().selected, 'iris-1b', 'before the first answer: the lightest');
+    await c.chat.send('tell me a story');
+    assert.equal(c.last().engine, 'iris-1b');
+    assert.equal(c.last().auto, true);
+    assert.deepEqual(c.core.router.loaded(), ['iris-1b']);
+    await c.chat.send('refactor this function to be faster');
+    assert.equal(c.last().engine, 'iris-5b', 'the 8 GB card stops at Iris Core');
+    assert.equal(c.core.state().selected, 'iris-5b');
+    // (with 16 GB of memory Iris Spark may stay in main memory beside a bigger tier: the card holds one model)
+    assert.deepEqual(c.core.router.loaded().filter((t) => t !== 'iris-1b'), ['iris-5b']);
+    await c.chat.send('what is 2 plus 2 in words');
+    assert.equal(c.last().engine, 'iris-1b');
+    assert.ok(c.core.router.loaded().includes('iris-1b'));
+    // a fixed choice is left alone
+    await c.core.switchModel('iris-5b');
+    assert.equal(c.core.state().auto, false);
+    await c.chat.send('tell me a story');
+    assert.equal(c.last().engine, 'iris-5b');
+    assert.equal(c.last().auto, undefined);
+    assert.deepEqual(await c.core.switchModel('auto'), { ok: true });
+    await c.core.deleteTier('iris-13b');
+    assert.equal(c.box.settings.model, 'auto', 'deleting a tier keeps Auto');
+    await c.end();
+  });
+  it('is not offered with nothing downloaded', async () => {
+    const c = await chatWith(2, { installed: [] });
+    assert.deepEqual(await c.core.switchModel('auto'), { ok: false, error: 'not-installed' });
+    await c.end();
+  });
+});
+
+describe('tool history sent to a model', () => {
+  after(() => Promise.all(openChats.splice(0).map((end) => end())));
+  const card = (over: object) => ({ id: 'c1', tool: 'switch', title: 'Turn on: Dark Mode', detail: '', state: 'done', reply: 'Switched to Dark Mode. (before: light mode)', fn: { name: 'set_switch', args: '{"switch":"dark_mode","state":"on"}' }, ...over }) as never;
+  it('sends finished tools as tool_calls and tool messages, never as bracketed text', () => {
+    const out = assistantHistory({ id: 'm', role: 'assistant', time: '', text: 'Done.', cards: [card({}), card({ id: 'c2', state: 'failed', reply: 'It failed.' })] });
+    assert.equal(out.length, 4);
+    assert.deepEqual(out[0], {
+      role: 'assistant',
+      content: '',
+      tool_calls: [
+        { id: 'c1', type: 'function', function: { name: 'set_switch', arguments: '{"switch":"dark_mode","state":"on"}' } },
+        { id: 'c2', type: 'function', function: { name: 'set_switch', arguments: '{"switch":"dark_mode","state":"on"}' } },
+      ],
+    });
+    assert.deepEqual(out[1], { role: 'tool', tool_call_id: 'c1', content: 'done: Switched to Dark Mode. (before: light mode)' });
+    assert.equal(out[2]!.role, 'tool');
+    assert.deepEqual(out[3], { role: 'assistant', content: 'Done.' });
+    assert.ok(!JSON.stringify(out).includes('[Turn on'), 'nothing to imitate');
+  });
+  it('leaves out cards that never finished and keeps plain answers plain', () => {
+    const out = assistantHistory({ id: 'm', role: 'assistant', time: '', text: 'Hello', cards: [card({ state: 'pending' }), card({ id: 'p', fn: undefined })] });
+    assert.deepEqual(out, [{ role: 'assistant', content: 'Hello' }]);
+  });
+  it('cleans pretend results out of conversations saved before', () => {
+    const out = assistantHistory({ id: 'm', role: 'assistant', time: '', text: '[Turn off: Dark Mode: done, Switched to Light Mode.]\nAll set.' });
+    assert.deepEqual(out, [{ role: 'assistant', content: 'All set.' }]);
+  });
+  it('recognises a model printing a result instead of calling the tool', () => {
+    assert.equal(looksLikeFakeTool('[Run this command as you: done, ok]'), true);
+    assert.equal(looksLikeFakeTool('Sure.\n[Write this file: failed]\nbye'), true);
+    assert.equal(looksLikeFakeTool('Use arrays like [1, 2, 3] and [a: b]'), false);
+    assert.equal(looksLikeFakeTool('I turned it on'), false);
+    assert.equal(stripFakeTool('[Turn off Dark Mode: done, ok]\nDone.'), 'Done.');
+  });
+  it('a real conversation sends the earlier tool use as structured messages', async () => {
+    const c = await chatWith(0, { installed: ['iris-1b'] });
+    void c.chat.send('try: ls -la', { source: 'chat' });
+    await until('the answer', () => c.chat.state().current?.messages.at(-1)?.status === 'done' || !!c.chat.state().current?.messages.at(-1)?.cards?.some((k) => k.state === 'pending'));
+    const waiting = c.chat.state().current!.messages.at(-1)!.cards?.find((k) => k.state === 'pending');
+    if (waiting) await c.chat.answerCard(waiting.id, 'once');
+    await c.chat.idle();
+    const conversation = c.chat.state().current!;
+    const done = conversation.messages.at(-1)!.cards!.find((k) => k.fn);
+    assert.equal(done?.fn?.name, 'run_command', 'the call the model made is kept');
+    const history = (c.chat as unknown as { history(c: unknown, a: unknown, t: string): { role: string; tool_calls?: unknown[]; content: string }[] }).history(conversation, { id: 'x', role: 'assistant', time: '', text: '' }, 'iris-1b');
+    assert.ok(history.some((m) => m.role === 'assistant' && m.tool_calls?.length), 'a tool_calls message');
+    assert.ok(history.some((m) => m.role === 'tool'), 'and its result');
+    assert.ok(!history.some((m) => /^\[.*: (done|failed)/m.test(m.content)), 'no bracketed text');
+    assert.match(history[0]!.content, /Current desktop settings \(live\)/);
+    assert.match(history[0]!.content, /- accent: blue/);
+    await c.end();
+  });
+});
+
+describe('desktop settings: before and after', () => {
+  it('says what a setting was, and reads them all on request', async () => {
+    const { r, host } = runner(0);
+    const accent = await r.run({ tool: 'desktop.set', setting: 'accent', value: 'purple' }, 'iris-pulse');
+    assert.equal(accent.reply, 'Accent colour changed from blue to purple.');
+    const same = await r.run({ tool: 'desktop.set', setting: 'accent', value: 'blue' }, 'iris-pulse');
+    assert.equal(same.reply, 'Accent colour was already blue; nothing changed.');
+    const read = await r.run({ tool: 'desktop.get' }, 'iris-pulse');
+    assert.equal(read.status, 'done');
+    assert.match(read.output!, /^theme: light$/m);
+    assert.match(read.output!, /^accent: blue$/m);
+    assert.deepEqual(validCall({ tool: 'desktop.get' }), { tool: 'desktop.get' });
+    assert.deepEqual(toCall('get_desktop_settings', '{}', () => null), { tool: 'desktop.get' });
+    assert.ok(host.did.includes('desktop accent purple'));
+  });
+  it('offers the read-only tool to a model at every level that allows information', () => {
+    const names = (level: number) => (modelTools(fromHelper(level), ALL) as { function: { name: string } }[]).map((t) => t.function.name);
+    assert.ok(names(0).includes('get_desktop_settings') && names(2).includes('get_desktop_settings'));
   });
 });

@@ -20,6 +20,7 @@ export const SEARCH: SearchEntry[] = [
   { page: 'snapshots', anchor: 'schedule', label: 'settings.snap.schedule' },
   { page: 'updates', label: 'settings.page.updates', kw: 'settings.kw.updates' },
   { page: 'updates', anchor: 'lithe-software', label: 'settings.lu.title', kw: 'settings.kw.litheUpdates' },
+  { page: 'updates', anchor: 'lithe-history', label: 'settings.lu.history', kw: 'settings.kw.litheUpdates' },
   { page: 'diagnostics', label: 'settings.page.diagnostics', kw: 'settings.kw.diagnostics' },
   { page: 'diagnostics', anchor: 'log', label: 'settings.diag.log', kw: 'settings.kw.log' },
   { page: 'diagnostics', anchor: 'reset-all', label: 'settings.diag.reset', kw: 'settings.kw.reset' },

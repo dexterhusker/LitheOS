@@ -1,15 +1,15 @@
 import { app } from 'electron';
-import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { translate, type TranslationKey } from '../../../shared/i18n';
-import type { AdminResult, LitheUpdatePhase, LitheUpdateState } from '../../../shared/ipc';
+import type { AdminResult, LitheCommit, LitheUpdatePhase, LitheUpdateState } from '../../../shared/ipc';
 import { validRemote } from '../../../shared/settingsSchema';
-import { childEnv, findExecutable, HOME, useFakes } from '../../env';
+import { findExecutable, HOME, useFakes } from '../../env';
 import { handle, on, topic } from '../../hub';
 import { adminHelper } from '../admin';
 import { getSettings, onSettingsChange, updateSettings } from '../settings';
 import { restartShell } from '../system';
+import { exec, git, incomingSince, installRefusal, moveTo, readHistory, sameCommit, tail } from './repo';
 
 /**
  * Settings → Maintenance → Updates → "LitheOS software": updating the desktop itself (apps/,
@@ -32,8 +32,9 @@ const empty = (): LitheUpdateState => ({
   installed: { version: '', commit: null, date: null },
   repo: { path: DEFAULT_REPO, remote: '', exists: false, branch: null, head: null, dirty: false },
   tools: { git: false, node: false, npm: false },
-  check: { busy: false, at: null, behind: 0, incoming: [], error: null },
-  job: { busy: false, phase: 'idle', log: [], error: null, needsHelper: false },
+  check: { busy: false, at: null, behind: 0, incoming: [], remoteHead: null, error: null },
+  history: [],
+  job: { busy: false, phase: 'idle', log: [], error: null, needsHelper: false, target: null },
 });
 const state = topic<LitheUpdateState>('litheupdate', empty());
 const patch = (p: Partial<LitheUpdateState>): void => state.set({ ...state.get(), ...p });
@@ -42,66 +43,12 @@ const patchCheck = (p: Partial<LitheUpdateState['check']>): void => patch({ chec
 
 const t = (key: string, vars?: Record<string, string | number>) => translate(getSettings().language, key as TranslationKey, vars);
 
-// ------------------------------------------------------------------ running programs
-
-interface ExecOptions {
-  cwd?: string;
-  env?: NodeJS.ProcessEnv;
-  timeoutMs?: number;
-  onLine?: (line: string) => void;
-}
-
-/** Runs a program, each line of its output as it comes (both streams); the last of it is kept. */
-function exec(cmd: string, args: string[], o: ExecOptions = {}): Promise<{ code: number | null; out: string }> {
-  return new Promise((resolve) => {
-    let out = '';
-    let child;
-    try {
-      child = spawn(cmd, args, {
-        cwd: o.cwd ?? HOME,
-        // git must never wait for a password or a question nobody can answer
-        env: { ...childEnv(), LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '/bin/false', ...o.env },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-    } catch (e) {
-      resolve({ code: null, out: (e as Error).message });
-      return;
-    }
-    const timer = setTimeout(() => child.kill('SIGKILL'), o.timeoutMs ?? 60_000);
-    const lines = () => {
-      let rest = '';
-      return (d: Buffer) => {
-        const text = d.toString();
-        out = (out + text).slice(-6000);
-        // progress bars rewrite one line with \r
-        rest += text;
-        const parts = rest.split(/\r?\n|\r/);
-        rest = parts.pop() ?? '';
-        for (const l of parts) if (l.trim()) o.onLine?.(l);
-      };
-    };
-    child.stdout.on('data', lines());
-    child.stderr.on('data', lines());
-    child.on('error', (e) => {
-      clearTimeout(timer);
-      resolve({ code: null, out: e.message });
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ code, out });
-    });
-  });
-}
-
-const git = (cwd: string, args: string[], o: ExecOptions = {}) => exec('git', ['-c', 'protocol.ext.allow=never', ...args], { ...o, cwd });
-const tail = (out: string): string => out.trim().split('\n').slice(-4).join('\n');
-
 // ------------------------------------------------------------------ what is there
 
 const repoPath = (): string => getSettings().litheUpdate.repo || DEFAULT_REPO;
 
 function readInstalled(): LitheUpdateState['installed'] {
-  if (useFakes) return { version: '0.5.0', commit: FAKE_COMMIT, date: '2026-12-01T10:00:00Z' };
+  if (useFakes) return { version: '0.5.0', commit: fakeInstalled, date: '2026-12-01T10:00:00Z' };
   const dir = app.getAppPath();
   try {
     const j = JSON.parse(readFileSync(path.join(dir, 'version.json'), 'utf8')) as { version?: string; commit?: string; date?: string };
@@ -141,8 +88,21 @@ async function readRepo(): Promise<LitheUpdateState['repo']> {
   };
 }
 
+/** Development: a made-up history, newest first; the installed build is somewhere in it. */
+const FAKE_LOG: LitheCommit[] = [
+  ['f00dcafe1234', 'IrisAI: unload models when the window closes', '2026-12-02T09:10:00Z'],
+  ['b16b00b5abcd', 'Settings: Updates for LitheOS itself', '2026-12-01T18:30:00Z'],
+  ['0ddba11c0de1', 'Fix the dock icon bounce on slow machines', '2026-12-01T11:05:00Z'],
+  [FAKE_COMMIT, 'Iris: CPU / GPU switch beside the model picker', '2026-11-30T20:00:00Z'],
+  ['9a8b7c6d5e4f', 'Installer: keep the live medium out of sources.list', '2026-11-28T15:45:00Z'],
+  ['5f4e3d2c1b0a', 'Security levels: USBGuard starts with an empty list', '2026-11-25T08:20:00Z'],
+].map(([short, subject, date]) => ({ hash: `${short}${'0'.repeat(28)}`, short: short!.slice(0, 7), subject: subject!, date: date! }));
+let fakeInstalled = FAKE_COMMIT;
+const fakeIndex = (): number => FAKE_LOG.findIndex((c) => sameCommit(c.hash, fakeInstalled));
+
 async function refresh(): Promise<void> {
-  patch({ installed: readInstalled(), tools: tools(), repo: await readRepo() });
+  const repo = await readRepo();
+  patch({ installed: readInstalled(), tools: tools(), repo, history: useFakes ? FAKE_LOG : repo.exists ? await readHistory(repo.path) : [] });
 }
 
 // ------------------------------------------------------------------ checking
@@ -158,31 +118,19 @@ async function check(): Promise<AdminResult> {
     await refresh();
     if (useFakes) {
       await new Promise((r) => setTimeout(r, 900));
-      return done(null, {
-        behind: 3,
-        incoming: [
-          { hash: 'f00dcafe1234', subject: 'IrisAI: unload models when the window closes' },
-          { hash: 'b16b00b5abcd', subject: 'Settings: Updates for LitheOS itself' },
-          { hash: '0ddba11c0de1', subject: 'Fix the dock icon bounce on slow machines' },
-        ],
-      });
+      const newer = Math.max(0, fakeIndex());
+      return done(null, { behind: newer, incoming: FAKE_LOG.slice(0, newer).map((c) => ({ hash: c.short, subject: c.subject })), remoteHead: FAKE_LOG[0]!.hash.slice(0, 12) });
     }
     if (!tools().git) return done(t('settings.lu.err.noGit'));
-    const { repo } = state.get();
+    const { repo, installed } = state.get();
     if (!repo.exists) return done(t('settings.lu.err.noRepo', { path: repo.path }));
     const fetched = await git(repo.path, ['fetch', '--prune', 'origin'], { timeoutMs: 120_000 });
     if (fetched.code !== 0) return done(tail(fetched.out) || t('settings.lu.err.fetch'));
-    const up = await git(repo.path, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
-    if (up.code !== 0) return done(t('settings.lu.err.noUpstream'));
-    const [count, log] = await Promise.all([
-      git(repo.path, ['rev-list', '--count', 'HEAD..@{u}']),
-      git(repo.path, ['log', '-n', '30', '--format=%h%x09%s', 'HEAD..@{u}']),
-    ]);
-    const incoming = log.out
-      .split('\n')
-      .filter(Boolean)
-      .map((l) => ({ hash: l.split('\t')[0] ?? '', subject: l.split('\t').slice(1).join('\t') }));
-    return done(null, { behind: Number(count.out.trim()) || 0, incoming });
+    // newer than what RUNS (the installed build), not than what happens to be checked out
+    const news = await incomingSince(repo.path, installed.commit);
+    if (!news.ok) return done(t('settings.lu.err.noUpstream'));
+    patch({ history: await readHistory(repo.path) });
+    return done(null, { behind: news.behind, incoming: news.incoming, remoteHead: news.remoteHead });
   } catch (e) {
     return done((e as Error).message);
   }
@@ -200,8 +148,20 @@ const nodeOk = (v: string): boolean => {
 
 const PACKAGE_OF = { git: 'git', node: 'nodejs', npm: 'npm' } as const;
 
-async function install(): Promise<AdminResult> {
-  if (state.get().job.busy || state.get().check.busy) return { ok: false, error: 'failed', message: t('settings.lu.busy') };
+/**
+ * Installs the newest version (`target` null) or one commit of the history. The newest only when
+ * the remote really is ahead of what is installed; a commit only when it isn't the one running.
+ * The page disables its buttons by the same rules, but this is what holds.
+ */
+async function install(requested?: unknown): Promise<AdminResult> {
+  const refuse = (message: string): AdminResult => ({ ok: false, error: 'failed', message });
+  if (state.get().job.busy || state.get().check.busy) return refuse(t('settings.lu.busy'));
+  const target = typeof requested === 'string' && requested !== '' ? requested.toLowerCase() : null;
+  {
+    const { installed, check: c, repo } = state.get();
+    const refused = installRefusal({ target, installed: installed.commit, repoExists: repo.exists, checked: c.at !== null && !c.error, behind: c.behind });
+    if (refused) return refuse(t(`settings.lu.err.${refused}`));
+  }
   let log: string[] = [];
   let flushTimer: NodeJS.Timeout | null = null;
   const flush = () => {
@@ -214,7 +174,7 @@ async function install(): Promise<AdminResult> {
     flushTimer ??= setTimeout(flush, 100);
   };
   const phase = (p: LitheUpdatePhase) => patchJob({ phase: p, log });
-  patchJob({ busy: true, phase: 'tools', log: [], error: null, needsHelper: false });
+  patchJob({ busy: true, phase: 'tools', log: [], error: null, needsHelper: false, target });
   const fail = (message: string, needsHelper = false): AdminResult => {
     if (flushTimer) clearTimeout(flushTimer);
     patchJob({ busy: false, phase: 'failed', log, error: message, needsHelper });
@@ -227,7 +187,7 @@ async function install(): Promise<AdminResult> {
   };
 
   try {
-    if (useFakes) return await fakeInstall(say, phase, fail, cancelled);
+    if (useFakes) return await fakeInstall(target, say, phase, fail, cancelled);
 
     // 1. what building needs (the only step that may ask for the password before the last one)
     const missing = (Object.keys(PACKAGE_OF) as (keyof typeof PACKAGE_OF)[]).filter((k) => !tools()[k]);
@@ -252,11 +212,10 @@ async function install(): Promise<AdminResult> {
       if (now.code !== 0) await git(dir, ['remote', 'add', 'origin', cfg.remote]);
       else if (now.out.trim() !== cfg.remote) await git(dir, ['remote', 'set-url', 'origin', cfg.remote]);
     }
-    say('git pull --ff-only');
-    const pulled = await git(dir, ['pull', '--ff-only'], { onLine: say, timeoutMs: 20 * 60_000 });
-    if (pulled.code !== 0) return fail(/not possible to fast-forward|diverge/i.test(pulled.out) ? t('settings.lu.err.diverged') : tail(pulled.out));
-    const head = await git(dir, ['rev-parse', '--short=12', 'HEAD']);
-    const commit = /^[0-9a-f]{7,40}$/.test(head.out.trim()) ? head.out.trim() : 'unknown';
+    say('git fetch');
+    const moved = await moveTo(dir, target, state.get().installed.commit, say);
+    if (!moved.ok) return fail(moved.message || t(`settings.lu.err.${moved.error === 'checkout' || moved.error === 'fetch' ? 'fetch' : moved.error}` as TranslationKey));
+    const commit = moved.commit;
 
     // 3. the build, as the user
     const version = await exec('node', ['--version']);
@@ -299,7 +258,8 @@ async function install(): Promise<AdminResult> {
     say(t('settings.lu.installed'));
     patchJob({ busy: false, phase: 'done', log, error: null });
     await refresh();
-    patchCheck({ behind: 0, incoming: [] });
+    // what is newer than the version now running (after a roll back, the commits it left behind)
+    await check();
     // the new code runs after a restart; it asks first when windows are open
     setTimeout(() => void restartShell(), 1500);
     return { ok: true };
@@ -308,14 +268,17 @@ async function install(): Promise<AdminResult> {
 
 /** Development: the same steps acted out, with the real password dialog for the last one. */
 async function fakeInstall(
+  target: string | null,
   say: (l: string) => void,
   phase: (p: LitheUpdatePhase) => void,
   fail: (m: string) => AdminResult,
   cancelled: () => AdminResult
 ): Promise<AdminResult> {
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const to = target ? (FAKE_LOG.find((c) => sameCommit(c.hash, target)) ?? null) : FAKE_LOG[0]!;
+  if (!to) return fail(t('settings.lu.err.commit'));
   for (const [p, lines] of [
-    ['pull', ['git pull --ff-only', 'Updating a1b2c3d..f00dcaf', 'Fast-forward', ' apps/iris/ModelPicker.tsx | 24 ++++', ' 12 files changed']],
+    ['pull', ['git fetch', `git checkout -B main ${to.short}`, `Switched to and reset branch 'main'`, ' 12 files changed']],
     ['install', ['npm install', 'up to date, audited 412 packages']],
     ['build', ['npm run build', 'vite v8 building for production…', '✓ 187 modules transformed.', '✓ built in 4.2s', 'built system code']],
   ] as const) {
@@ -327,12 +290,14 @@ async function fakeInstall(
   }
   phase('deploy');
   say('lithe-admin update-deploy');
-  const r = await adminHelper(['update-deploy', repoPath(), 'f00dcafe1234'], 'admin.reason.litheupdate', { onLine: say, fakeOutput: 'Copying the build…\nSwitching to the new version…\nDone: LitheOS 0.5.0 (f00dcafe1234)' });
+  const r = await adminHelper(['update-deploy', repoPath(), to.hash.slice(0, 12)], 'admin.reason.litheupdate', { onLine: say, fakeOutput: `Copying the build…\nSwitching to the new version…\nDone: LitheOS 0.5.0 (${to.hash.slice(0, 12)})` });
   if (!r.ok) return r.error === 'cancelled' ? cancelled() : fail(r.message || t('settings.lu.err.deploy'));
   say(t('settings.lu.installed'));
+  fakeInstalled = to.hash.slice(0, 12);
   patchJob({ busy: false, phase: 'done', error: null });
-  patchCheck({ behind: 0, incoming: [] });
-  patch({ installed: { version: '0.5.0', commit: 'f00dcafe1234', date: new Date().toISOString() } });
+  await refresh();
+  const newer = Math.max(0, fakeIndex());
+  patchCheck({ behind: newer, incoming: FAKE_LOG.slice(0, newer).map((c) => ({ hash: c.short, subject: c.subject })), at: Date.now(), error: null });
   return { ok: true };
 }
 
@@ -358,7 +323,7 @@ async function setRepo(p: unknown): Promise<AdminResult> {
 export function startLitheUpdate(): void {
   handle('litheupdate:refresh', () => refresh());
   handle('litheupdate:check', () => check());
-  handle('litheupdate:install', () => install());
+  handle('litheupdate:install', (_e, commit) => install(commit));
   handle('litheupdate:set-repo', (_e, p) => setRepo(p));
   on('litheupdate:restart', () => void restartShell());
   onSettingsChange((s, prev) => {

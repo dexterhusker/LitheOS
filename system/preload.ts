@@ -367,7 +367,7 @@ const api: LitheAPI = {
     ...topic("litheupdate"),
     refresh: () => invoke("litheupdate:refresh"),
     check: () => invoke("litheupdate:check"),
-    install: () => invoke("litheupdate:install"),
+    install: (commit) => invoke("litheupdate:install", commit ?? null),
     setRepo: (patch) => invoke("litheupdate:set-repo", patch),
     restart: () => send("litheupdate:restart"),
   },

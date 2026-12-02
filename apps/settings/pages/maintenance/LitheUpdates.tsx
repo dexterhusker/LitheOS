@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useTopic } from '@shared/app/hooks';
 import { getLanguage, t, tn, type TranslationKey } from '@shared/i18n';
-import type { LitheUpdatePhase, LitheUpdateState } from '@shared/ipc';
+import type { LitheCommit, LitheUpdatePhase, LitheUpdateState } from '@shared/ipc';
 import { Button } from '@shared/ui/Button';
 import { Card, Note, Row, SectionTitle } from '@shared/ui/Card';
 import { DownloadIcon, RefreshIcon, RestartIcon, TerminalIcon } from '@shared/ui/icons';
@@ -17,6 +17,17 @@ const ONE_TIME = 'cd ~/LitheOS && git pull && bash scripts/deploy-live.sh';
 
 const STEPS: LitheUpdatePhase[] = ['tools', 'pull', 'install', 'build', 'deploy', 'done'];
 
+const sameCommit = (a: string | null, b: string | null): boolean => !!a && !!b && (a.startsWith(b) || b.startsWith(a));
+
+/** "2 days ago", "yesterday": the date's full form is in its tooltip. */
+function ago(iso: string): string {
+  const days = Math.round((new Date(iso).getTime() - Date.now()) / 86_400_000);
+  const rtf = new Intl.RelativeTimeFormat(getLanguage(), { numeric: 'auto' });
+  if (Math.abs(days) >= 1) return rtf.format(days, 'day');
+  const hours = Math.round((new Date(iso).getTime() - Date.now()) / 3_600_000);
+  return Math.abs(hours) >= 1 ? rtf.format(hours, 'hour') : rtf.format(Math.round((new Date(iso).getTime() - Date.now()) / 60_000), 'minute');
+}
+
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString(getLanguage(), { dateStyle: 'medium', timeStyle: 'short' }) : null);
 
 /** Settings → Maintenance → Updates: LitheOS itself (the desktop's apps, system and shared code). */
@@ -28,9 +39,18 @@ export function LitheUpdates() {
   const [editing, setEditing] = useState(false);
   const logEnd = useRef<HTMLDivElement>(null);
 
+  const autoChecked = useRef(false);
   useEffect(() => {
     void lithe?.litheUpdate.refresh();
   }, []);
+  // once, when the page opens: is there something newer? ("Install updates" waits for the answer)
+  const ready = !!s && s.repo.exists && s.tools.git && s.check.at === null && !s.check.busy && !s.job.busy;
+  useEffect(() => {
+    if (ready && !autoChecked.current) {
+      autoChecked.current = true;
+      void lithe?.litheUpdate.check();
+    }
+  }, [ready]);
   // the newest line stays in view while a build runs
   const lines = s?.job.log.length ?? 0;
   useEffect(() => {
@@ -40,6 +60,19 @@ export function LitheUpdates() {
   if (!s) return null;
   const { installed, repo, check, job } = s;
   const busy = job.busy || check.busy || action.busy;
+  // updates exist only when the remote is ahead of what is installed; with no checkout yet, installing downloads it
+  const checked = check.at !== null && !check.error;
+  const upToDate = repo.exists && checked && check.behind === 0;
+  const canInstall = !repo.exists || (checked && check.behind > 0);
+  const here = s.history.findIndex((c) => sameCommit(c.hash, installed.commit));
+
+  const installVersion = async (c: LitheCommit, older: boolean) => {
+    if (older) {
+      const ok = await lithe?.shell.dialog({ kind: 'confirm', title: t('settings.lu.rollback.title', { version: c.short }), message: t('settings.lu.rollback.message', { subject: c.subject }), confirmLabel: t('settings.lu.rollback'), danger: true });
+      if (!ok) return;
+    }
+    void action.run(() => lithe!.litheUpdate.install(c.hash));
+  };
   const step = STEPS.indexOf(job.phase);
   const showLog = job.log.length > 0 && job.phase !== 'idle';
   const pathValue = path ?? repo.path;
@@ -64,16 +97,14 @@ export function LitheUpdates() {
         <Row
           icon={<DownloadIcon size={20} />}
           label={t('settings.lu.version', { version })}
-          description={[when(installed.date) && t('settings.lu.built', { when: when(installed.date)! }), check.at && !check.error && check.behind === 0 && t('settings.lu.current')]
-            .filter(Boolean)
-            .join(' · ')}
-          badge={check.behind > 0 ? <Badge tone="accent">{tn('settings.lu.behind', check.behind)}</Badge> : undefined}
+          description={when(installed.date) ? t('settings.lu.built', { when: when(installed.date)! }) : undefined}
+          badge={check.behind > 0 ? <Badge tone="accent">{tn('settings.lu.behind', check.behind)}</Badge> : upToDate ? <Badge tone="success">{t('settings.lu.current')}</Badge> : undefined}
         >
           {check.busy && <Spinner />}
           <Button disabled={busy} onClick={() => void action.run(() => lithe!.litheUpdate.check())}>
             {t('settings.lu.check')}
           </Button>
-          <Button variant="primary" disabled={busy} onClick={() => void action.run(() => lithe!.litheUpdate.install())}>
+          <Button variant="primary" disabled={busy || !canInstall} onClick={() => void action.run(() => lithe!.litheUpdate.install())}>
             {job.busy && <Spinner size={12} />}
             {t('settings.lu.install')}
           </Button>
@@ -116,6 +147,29 @@ export function LitheUpdates() {
               {t('settings.lu.restart.button')}
             </Button>
           </Row>
+        )}
+      </Card>
+      <SectionTitle anchor="lithe-history">{t('settings.lu.history')}</SectionTitle>
+      <Card>
+        {s.history.length === 0 ? (
+          <Row label={t('settings.lu.history.none')} description={t('settings.lu.history.none.desc')} />
+        ) : (
+          s.history.map((c, i) => {
+            const isHere = i === here;
+            const older = here >= 0 && i > here;
+            return (
+              <Row
+                key={c.hash}
+                label={c.subject}
+                description={`${c.short} · ${ago(c.date)}`}
+                badge={isHere ? <Badge tone="success">{t('settings.lu.installedBadge')}</Badge> : undefined}
+              >
+                <Button disabled={isHere || busy} data-tip={when(c.date) ?? undefined} onClick={() => void installVersion(c, here < 0 || older)}>
+                  {t(isHere ? 'settings.lu.installedBadge' : older ? 'settings.lu.rollback' : 'settings.lu.installThis')}
+                </Button>
+              </Row>
+            );
+          })
         )}
       </Card>
       {job.needsHelper && (
