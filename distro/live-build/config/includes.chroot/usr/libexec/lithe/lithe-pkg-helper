@@ -1,0 +1,161 @@
+#!/bin/bash
+# lithe-pkg-helper — the App Store's root helper (docs/litheos_app_store_architecture_
+# specification.md §4). The Store runs as the normal user; every change to the installed
+# software goes through here, as root, and only through here:
+#
+#   lithe-pkg-helper install lithe|apt|flatpak NAME     install (streams progress)
+#   lithe-pkg-helper remove  lithe|apt|flatpak NAME [--purge]
+#   lithe-pkg-helper update-all                         apt and Flatpak updates (streams)
+#   lithe-pkg-helper protected NAME                     exit 0 when NAME can never be removed
+#
+# Who may call it: root, through `lithe-admin store …` (sudo, with LitheOS's own password
+# dialog: the session has no polkit agent, so org.litheos.store.manage-packages — installed
+# beside this file — is for the day it has one: pkexec runs this very script).
+#
+# What it refuses, whatever the caller says: removing the desktop and what it runs on
+# (PROTECTED below; shared/store.ts holds the same list, scripts/test-store.sh compares them),
+# removing something that would also take a protected package with it, names that could be
+# read as options or paths, and a "lithe" package that is not named lithe-*. It never touches
+# a user's home folder: "purge" is apt's own (system files only); the Store deletes an app's
+# data folder itself, as the user, after asking.
+#
+# Output (read by system/services/store): "@@STAGE name", "@@PROGRESS percent text", and apt's
+# own messages for the log. Exit status 0 only when the job worked.
+set -Eeuo pipefail
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive
+
+# Tests (never as root): LITHE_PKG_TEST_BIN=dir puts stand-ins for apt-get, dpkg-query and
+# flatpak first in PATH, so no real package is touched.
+if [[ -n ${LITHE_PKG_TEST_BIN:-} && $(id -u) != 0 ]]; then
+  PATH="$LITHE_PKG_TEST_BIN:$PATH"
+  TEST=1
+else
+  TEST=0
+fi
+
+fail() {
+  echo "lithe-pkg-helper: $*" >&2
+  echo "@@ERROR $*"
+  exit 2
+}
+[[ $TEST == 1 || $(id -u) == 0 ]] || fail "must run as root"
+
+# The desktop and what it runs on (keep in step with PROTECTED_PACKAGES in shared/store.ts)
+PROTECTED=(
+  lithe-shell lithe-settings lithe-store lithe-files lithe-terminal lithe-iris lithe-runtime lithe-installer
+  xorg openbox picom network-manager pipewire wireplumber sudo systemd dbus bash coreutils apt dpkg libc6
+  linux-image-amd64 grub-pc grub-efi-amd64
+)
+PROTECTED_PREFIXES=(xserver-xorg linux-image- lithe-runtime systemd- pipewire- network-manager-)
+
+is_protected() {
+  local p=$1 x
+  for x in "${PROTECTED[@]}"; do
+    if [[ $p == "$x" ]]; then return 0; fi
+  done
+  for x in "${PROTECTED_PREFIXES[@]}"; do
+    if [[ $p == "$x"* ]]; then return 0; fi
+  done
+  return 1
+}
+
+DEB_RE='^[a-z0-9][a-z0-9.+-]{0,100}$'
+FLATPAK_RE='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,200}$'
+
+check_name() { # SOURCE NAME
+  case $1 in
+    lithe)
+      [[ $2 =~ $DEB_RE && $2 == lithe-* ]] || fail "not a LitheOS package: $2"
+      ;;
+    apt)
+      [[ $2 =~ $DEB_RE ]] || fail "not a package name: $2"
+      ;;
+    flatpak)
+      [[ $2 =~ $FLATPAK_RE ]] || fail "not a Flatpak id: $2"
+      ;;
+    *) fail "unknown source: $1" ;;
+  esac
+}
+
+# apt's progress (APT::Status-Fd lines) as our own lines; everything else is passed on
+progress() {
+  local line kind a b c
+  while IFS= read -r line; do
+    case $line in
+      dlstatus:* | pmstatus:*)
+        IFS=: read -r kind a b c <<<"$line"
+        if [[ $kind == dlstatus ]]; then echo "@@STAGE downloading"; else echo "@@STAGE installing"; fi
+        echo "@@PROGRESS ${b%.*} ${c:-}"
+        ;;
+      *) echo "$line" ;;
+    esac
+  done
+}
+
+APT_OPTS=(-y -o APT::Status-Fd=1 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+
+verb=${1:-}
+shift || true
+
+case $verb in
+  protected)
+    [[ -n ${1:-} ]] || fail "which package?"
+    is_protected "$1"
+    ;;
+
+  install)
+    src=${1:-}
+    name=${2:-}
+    check_name "$src" "$name"
+    echo "@@STAGE resolving"
+    if [[ $src == flatpak ]]; then
+      echo "@@STAGE installing"
+      flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+      flatpak install --system -y --noninteractive flathub "$name"
+    else
+      # (a refresh may fail offline: the local pool and what is cached still install)
+      apt-get update -q || true
+      apt-get install "${APT_OPTS[@]}" "$name" | progress
+    fi
+    echo "@@PROGRESS 100"
+    ;;
+
+  remove)
+    src=${1:-}
+    name=${2:-}
+    mode=${3:-}
+    check_name "$src" "$name"
+    [[ -z $mode || $mode == --purge ]] || fail "unknown option: $mode"
+    if [[ $src == flatpak ]]; then
+      echo "@@STAGE removing"
+      flatpak uninstall --system -y --noninteractive "$name"
+    else
+      if is_protected "$name"; then fail "$name is part of the LitheOS desktop and can't be removed"; fi
+      # the removal must not drag a protected package along (dependencies)
+      would=$(apt-get -s remove "$name" 2>/dev/null | sed -n 's/^Remv \([^ ]*\).*/\1/p')
+      for p in $would; do
+        if is_protected "$p"; then fail "removing $name would also remove $p, which the system needs"; fi
+      done
+      echo "@@STAGE removing"
+      if [[ $mode == --purge ]]; then
+        apt-get purge "${APT_OPTS[@]}" "$name" | progress
+      else
+        apt-get remove "${APT_OPTS[@]}" "$name" | progress
+      fi
+    fi
+    echo "@@PROGRESS 100"
+    ;;
+
+  update-all)
+    echo "@@STAGE resolving"
+    apt-get update -q || true
+    apt-get full-upgrade "${APT_OPTS[@]}" | progress
+    if command -v flatpak >/dev/null 2>&1; then
+      echo "@@STAGE installing"
+      flatpak update --system -y --noninteractive
+    fi
+    echo "@@PROGRESS 100"
+    ;;
+
+  *) fail "unknown action: ${verb:-none}" ;;
+esac

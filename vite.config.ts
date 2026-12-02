@@ -29,6 +29,11 @@ const pages = {
   lock: 'shell/lock/index.html',
   installer: 'apps/installer/index.html',
   iris: 'apps/iris/index.html',
+  store: 'apps/store/index.html',
+  notes: 'apps/notes/index.html',
+  tasks: 'apps/tasks/index.html',
+  monitor: 'apps/monitor/index.html',
+  preview: 'apps/preview/index.html',
   spotlight: 'shell/spotlight/index.html',
 };
 

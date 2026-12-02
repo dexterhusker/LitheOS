@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
+<!--
+  The App Store's one privileged action. LitheOS has no polkit authentication agent yet, so the
+  Store reaches the helper through `lithe-admin store …` (sudo and LitheOS's own password dialog);
+  this file is what pkexec will use once there is an agent: the user authenticates once and the
+  authorisation is kept for the session. The helper itself refuses the protected core packages.
+-->
+<policyconfig>
+  <vendor>LitheOS</vendor>
+  <vendor_url>https://litheos.org</vendor_url>
+  <action id="org.litheos.store.manage-packages">
+    <description>Install, update and remove software</description>
+    <message>Authentication is required to install, update or remove software</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/lithe/lithe-pkg-helper</annotate>
+  </action>
+</policyconfig>

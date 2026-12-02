@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The AppStream metadata the App Store shows (docs/litheos_app_store_architecture_specification.md §3A). -->
+<component type="desktop-application">
+  <id>org.litheos.notes</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-LitheOS</project_license>
+  <name>Notes</name>
+  <name xml:lang="es">Notas</name>
+  <name xml:lang="ca">Notes</name>
+  <summary>Fast Markdown notes kept as plain files</summary>
+  <summary xml:lang="es">Notas rápidas en Markdown guardadas como archivos simples</summary>
+  <summary xml:lang="ca">Notes ràpides en Markdown desades com a fitxers simples</summary>
+  <description>
+    <p>Notes is a fast Markdown scratchpad. Every note is a plain .md file in your Documents/Notes folder, so nothing is locked in. Notes you save are also indexed on this computer so Iris can search them and use them as memory.</p>
+    <p xml:lang="es">Notas es un bloc rápido en Markdown. Cada nota es un archivo .md simple en tu carpeta Documentos/Notes, así que nada queda atrapado. Las notas que guardas también se indexan en este equipo para que Iris pueda buscar en ellas y usarlas como memoria.</p>
+    <p xml:lang="ca">Notes és un bloc ràpid en Markdown. Cada nota és un fitxer .md simple a la teva carpeta Documents/Notes, així que res no queda atrapat. Les notes que deses també s'indexen en aquest equip perquè Iris hi pugui cercar i usar-les com a memòria.</p>
+  </description>
+  <launchable type="desktop-id">lithe-notes.desktop</launchable>
+  <provides><id>lithe-notes.desktop</id></provides>
+  <pkgname>lithe-notes</pkgname>
+  <categories>
+    <category>Office</category>
+    <category>TextEditor</category>
+    <category>Utility</category>
+  </categories>
+  <keywords>
+    <keyword>notes</keyword>
+    <keyword>markdown</keyword>
+    <keyword>memo</keyword>
+    <keyword>scratchpad</keyword>
+  </keywords>
+  <content_rating type="oars-1.1"/>
+  <developer id="org.litheos"><name>LitheOS</name></developer>
+</component>

@@ -29,6 +29,11 @@ const PAGES = {
   lock: 'shell/lock',
   installer: 'apps/installer',
   iris: 'apps/iris',
+  store: 'apps/store',
+  notes: 'apps/notes',
+  tasks: 'apps/tasks',
+  monitor: 'apps/monitor',
+  preview: 'apps/preview',
   spotlight: 'shell/spotlight',
 } as const;
 

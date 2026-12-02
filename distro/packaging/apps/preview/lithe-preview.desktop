@@ -1,0 +1,17 @@
+[Desktop Entry]
+# Stands in for the LitheOS app (the Store's package puts it on the system); LitheOS lists the app itself
+# (system/apps/index.ts), so this entry stays hidden. It is here for xdg-open and default-app choices.
+Type=Application
+Name=Preview
+Name[es]=Vista previa
+Name[ca]=Vista prèvia
+Comment=An instant file viewer and light PDF reader
+Comment[es]=Un visor instantáneo de archivos y lector de PDF ligero
+Comment[ca]=Un visor instantani de fitxers i lector de PDF lleuger
+Icon=lithe-preview
+Exec=lithe-ctl app preview %F
+NoDisplay=true
+X-Lithe-App=preview
+Categories=Graphics;Viewer;Office;
+MimeType=application/pdf;image/png;image/jpeg;image/gif;image/webp;image/svg+xml;image/bmp;
+Keywords=preview;quick look;pdf;viewer;image;

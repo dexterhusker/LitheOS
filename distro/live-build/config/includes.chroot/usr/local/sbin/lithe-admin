@@ -32,6 +32,8 @@
 #   lithe-admin printer-add NAME URI      add one (driverless)
 #   lithe-admin printer-remove NAME
 #   lithe-admin update-deploy SRC COMMIT  put a LitheOS build made in SRC (your checkout) on the system
+#   lithe-admin store ARGS...             the App Store's installs and removals (runs lithe-pkg-helper,
+#                                         which refuses the protected core packages)
 set -Eeuo pipefail
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 
@@ -115,6 +117,15 @@ case $verb in
   apt-remove)
     check_all "$PKG_RE" "$@"
     apt-get remove -y "$@"
+    ;;
+  store)
+    # the App Store's own narrow helper holds the rules (protected packages, names); this verb
+    # only hands the job over, so sudo at security level 3+ (which keeps lithe-admin) still works
+    helper=/usr/libexec/lithe/lithe-pkg-helper
+    # (tests only, never as root: a helper of their own)
+    if [[ -n $R ]]; then helper=${LITHE_PKG_HELPER:-$helper}; fi
+    [[ -x $helper ]] || fail "the App Store's helper is not installed (rebuild the ISO, or run scripts/deploy-live.sh)"
+    exec "$helper" "$@"
     ;;
   apt-update) apt-get update ;;
   apt-upgrade) apt-get -y -o APT::Status-Fd=1 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade ;;

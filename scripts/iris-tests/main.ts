@@ -6,12 +6,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
+import { gzipSync } from 'node:zlib';
 import { translate, type Language, type TranslationKey } from '../../shared/i18n';
 import ca from '../../shared/i18n/ca.json';
 import en from '../../shared/i18n/en.json';
@@ -58,7 +59,7 @@ import { cleanTranscript, matchWake } from '../../system/services/iris/voice/wak
 import { continueYaml, writeContinueConfig } from '../../system/services/iris/continue';
 import { IrisCore, type IrisSettings } from '../../system/services/iris/core';
 import { download, DownloadError, type DownloadOptions } from '../../system/services/iris/download';
-import { resolveTarget } from '../../system/services/iris/files';
+import { locateExisting, resolveTarget } from '../../system/services/iris/files';
 import { ModelStore, VoiceStore } from '../../system/services/iris/models';
 import { accessOf, capabilityStates, customPolicy, defaultPolicy, evaluate, loadPolicy, parseCustom, parsePolicy, widens } from '../../system/services/iris/policy';
 import { matchPulse } from '../../system/services/iris/pulse';
@@ -67,7 +68,20 @@ import { convert, evaluateExpression } from '../../system/services/iris/pulse/ma
 import { PulseRegistry, type RegistryItem } from '../../system/services/iris/pulse/registry';
 import { IrisRouter } from '../../system/services/iris/router';
 import { extractRuntime, extractWhisper, fakeBackend, findRuntime, findWhisper, llamaArgs, llamaBackend, type Backend } from '../../system/services/iris/runtime';
-import { ToolRunner, validCall, type ToolContext, type ToolHost } from '../../system/services/iris/tools';
+import { ToolRunner, validCall, type AppsBridge, type ToolContext, type ToolHost } from '../../system/services/iris/tools';
+import { APP_INTENTS, DEFAULT_APP_ACCESS, GRAPH_APPS, type AppAccessMap, type GraphApp, type GraphEntity, type IntentVerb, type TaskItem, type TaskView } from '../../shared/graph';
+import { wantsTools } from '../../shared/irisWork';
+import { SETTINGS } from '../../shared/settingsSchema';
+import { isProtectedPackage, NATIVE_APPS, nativeByPackage, validPackageName } from '../../shared/store';
+import { counts, dayOf, dueDate, extractTaskTitles, inView, isOverdue, normalizeDue, parseDue, sortTasks } from '../../shared/tasks';
+import { describeProcesses, cpuPercent, mayEnd, parseFailedUnits, parseNvidiaXml, parseStat, parseStatus, totalTicks } from '../../system/services/activity/procfs';
+import { ContextTracker, describeContext } from '../../system/services/graph/awareness';
+import { ftsQuery, PersonalGraph } from '../../system/services/graph/db';
+import { IntentRegistry, validIntent } from '../../system/services/graph/intents';
+import { fileNameFor, freeName, listNotes, noteEntity, notePath, previewOf, writeNote } from '../../system/services/notes/files';
+import { cleanAnnotations, describeFile, kindOf } from '../../system/services/preview/kinds';
+import { parseAppstream, parseDownloadSize, parseDpkgInstalled, parseFlatpak, parseUpgradable, readAppstream } from '../../system/services/store/catalog';
+import { TaskStore } from '../../system/services/tasks/store';
 
 declare const __PANELS__: { page: string; anchor?: string; label: string; kw?: string }[];
 
@@ -2046,5 +2060,811 @@ describe('desktop settings: before and after', () => {
   it('offers the read-only tool to a model at every level that allows information', () => {
     const names = (level: number) => (modelTools(fromHelper(level), ALL) as { function: { name: string } }[]).map((t) => t.function.name);
     assert.ok(names(0).includes('get_desktop_settings') && names(2).includes('get_desktop_settings'));
+  });
+});
+
+// ------------------------------------------------------------------ the app suite: Personal Graph, intents, files, store
+
+describe('the Personal Graph', () => {
+  const note = (id: string, title: string, body: string, over: Partial<GraphEntity> = {}): GraphEntity => ({ id, app: 'notes', kind: 'Note', title, body, updated: 1000, ...over });
+  it('finds records by word and prefix, best match first, with the match marked', () => {
+    const g = new PersonalGraph(':memory:');
+    g.upsert(note('a', 'Flight', 'The flight to Lisbon departs on Thursday'));
+    g.upsert(note('b', 'Shopping', 'milk, eggs and bread'));
+    g.upsert(note('c', 'Lisbon hotel', 'Booking number 7731'));
+    const hits = g.search({ text: 'lisb' });
+    assert.deepEqual(hits.map((h) => h.entity.id).sort(), ['a', 'c']);
+    assert.equal(hits[0]!.entity.id, 'c', 'a title match ranks above a body match');
+    assert.match(hits.find((h) => h.entity.id === 'a')!.snippet, /«Lisbon»/);
+    assert.equal(g.search({ text: 'milk eggs' }).length, 1, 'every word must match');
+    assert.equal(g.search({ text: 'milk lisbon' }).length, 3, 'when nothing has every word, any word will do');
+    assert.equal(g.search({ text: 'zzz' }).length, 0);
+    g.close();
+  });
+  it('folds case and accents, and never reads typed text as query syntax', () => {
+    const g = new PersonalGraph(':memory:');
+    g.upsert(note('a', 'Café', 'Reservar mesa en el café'));
+    assert.equal(g.search({ text: 'CAFE' }).length, 1);
+    for (const nasty of ['"', '""', 'a OR b', 'NEAR(', '*', 'title:x', "'; DROP TABLE entities; --", '(', '-x', '^']) assert.doesNotThrow(() => g.search({ text: nasty }), nasty);
+    assert.equal(g.count(), 1);
+    assert.equal(ftsQuery('   '), null);
+    assert.equal(ftsQuery('a"b'), '"a"* "b"*');
+    g.close();
+  });
+  it('keeps each app to its own namespace and removes only that', () => {
+    const g = new PersonalGraph(':memory:');
+    g.upsert(note('n1', 'Idea', 'ship the thing'));
+    g.upsert({ id: 't1', app: 'tasks', kind: 'Task', title: 'Ship the thing', body: 'ship', updated: 1 });
+    assert.equal(g.search({ text: 'ship' }).length, 2);
+    assert.deepEqual(g.search({ text: 'ship', app: 'tasks' }).map((h) => h.entity.id), ['t1']);
+    assert.deepEqual(g.search({ text: 'ship', kind: 'Note' }).map((h) => h.entity.id), ['n1']);
+    g.clearApp('tasks');
+    assert.equal(g.count('tasks'), 0);
+    assert.equal(g.count('notes'), 1);
+    assert.equal(g.search({ text: 'ship' }).length, 1, 'the index went with the records');
+    g.close();
+  });
+  it('replaces a record that is saved again, and forgets one that is removed', () => {
+    const g = new PersonalGraph(':memory:');
+    g.upsert(note('a', 'One', 'alpha'));
+    g.upsert(note('a', 'One', 'beta'));
+    assert.equal(g.count(), 1);
+    assert.equal(g.search({ text: 'alpha' }).length, 0);
+    assert.equal(g.search({ text: 'beta' }).length, 1);
+    g.remove('notes', 'Note', 'a');
+    assert.equal(g.search({ text: 'beta' }).length, 0);
+    assert.equal(g.get('notes', 'Note', 'a'), null);
+    g.close();
+  });
+  it('refuses records that are not valid', () => {
+    const g = new PersonalGraph(':memory:');
+    assert.equal(g.upsert({ ...note('a', 'x', 'y'), app: 'nope' as never }), false);
+    assert.equal(g.upsert({ ...note('a', 'x', 'y'), kind: 'Nope' as never }), false);
+    assert.equal(g.upsert(note('', 'x', 'y')), false);
+    assert.equal(g.upsert(note('a', 'x', 'y'.repeat(300 * 1024))), false);
+    assert.equal(g.upsert(note('a', 'x', 'y', { meta: { big: 'z'.repeat(5000) } })), false);
+    assert.equal(g.count(), 0);
+    g.close();
+  });
+  it('keeps its records between runs', () => {
+    const file = path.join(dir('graph'), 'sub', 'personal-graph.db');
+    const a = new PersonalGraph(file);
+    a.upsert(note('a', 'Persisted', 'still here', { meta: { due: '2026-12-05', flagged: true, from: null } }));
+    a.close();
+    const b = new PersonalGraph(file);
+    const got = b.search({ text: 'still' })[0]!.entity;
+    assert.equal(got.title, 'Persisted');
+    assert.deepEqual(got.meta, { due: '2026-12-05', flagged: true, from: null });
+    b.close();
+  });
+  it('answers in well under 10 ms with thousands of records', () => {
+    const g = new PersonalGraph(path.join(dir('graph-speed'), 'g.db'));
+    const words = ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf', 'hotel', 'india', 'juliet'];
+    for (let i = 0; i < 3000; i++) g.upsert(note(`n${i}`, `Note ${i} ${words[i % 10]}`, `${words[(i * 3) % 10]} ${words[(i * 7) % 10]} lorem ipsum dolor sit amet ${i}`));
+    g.search({ text: 'warm up' });
+    const t0 = performance.now();
+    for (let i = 0; i < 50; i++) g.search({ text: `${words[i % 10]} ${words[(i + 3) % 10]}`, limit: 10 });
+    const each = (performance.now() - t0) / 50;
+    console.log(`# personal graph: ${each.toFixed(2)} ms per search over ${g.count()} records`);
+    assert.ok(each < 10, `${each} ms`);
+    g.close();
+  });
+});
+
+describe('app intents and onscreen awareness', () => {
+  it('accepts only well-formed calls to an app that has the verb', () => {
+    assert.deepEqual(validIntent({ app: 'notes', verb: 'search', target: 'lisbon' }), { app: 'notes', verb: 'search', target: 'lisbon' });
+    assert.deepEqual(validIntent({ app: 'tasks', verb: 'create', target: 'Call Anna', options: { due: '2026-12-05' } }), { app: 'tasks', verb: 'create', target: 'Call Anna', options: { due: '2026-12-05' } });
+    for (const bad of [
+      null,
+      {},
+      { app: 'nope', verb: 'open' },
+      { app: 'notes', verb: 'delete' },
+      { app: 'monitor', verb: 'create', target: 'x' },
+      { app: 'preview', verb: 'search', target: 'x' },
+      { app: 'notes', verb: 'create' },
+      { app: 'notes', verb: 'create', target: '   ' },
+      { app: 'notes', verb: 'open', target: 'a\0b' },
+      { app: 'notes', verb: 'open', target: 'x'.repeat(5000) },
+      { app: 'tasks', verb: 'create', target: 'x', options: { 'bad key': 'v' } },
+      { app: 'tasks', verb: 'create', target: 'x', options: 'due' },
+    ]) assert.equal(validIntent(bad), null, JSON.stringify(bad));
+    assert.deepEqual(validCall({ tool: 'app.intent', app: 'notes', verb: 'open', target: 'x' }), { tool: 'app.intent', app: 'notes', verb: 'open', target: 'x' });
+    assert.equal(validCall({ tool: 'app.intent', app: 'notes', verb: 'rm' }), null);
+  });
+  it('runs what an app registered and says so when it is not there', async () => {
+    const reg = new IntentRegistry();
+    assert.equal(reg.has('notes'), false);
+    assert.deepEqual(await reg.invoke({ app: 'notes', verb: 'search', target: 'a' }, 'nope'), { ok: false, reply: 'nope' });
+    reg.register('notes', { search: (r) => ({ ok: true, reply: `found ${r.target}` }), summarize: () => { throw new Error('boom'); } });
+    assert.deepEqual(reg.available(), [{ app: 'notes', verbs: ['search', 'summarize'] }]);
+    assert.equal((await reg.invoke({ app: 'notes', verb: 'search', target: 'x' }, 'nope')).reply, 'found x');
+    assert.equal((await reg.invoke({ app: 'notes', verb: 'open' }, 'nope')).reply, 'nope', 'a verb the app lacks');
+    assert.equal((await reg.invoke({ app: 'notes', verb: 'summarize' }, 'nope')).ok, false, 'a failing app does not break the caller');
+    reg.unregister('notes');
+    assert.equal(reg.has('notes'), false);
+  });
+  it('knows what the last focused app window shows, and forgets it when it closes', () => {
+    let now = 1_000_000;
+    const tr = new ContextTracker(() => now);
+    assert.equal(tr.snapshot().appId, null);
+    tr.windows({ windows: [{ id: 1, appId: 'lithe:notes', title: 'Notes' }, { id: 2, appId: 'firefox.desktop', title: 'Docs' }], activeId: 1 });
+    tr.report('lithe:notes', { item: '/home/a/Notes/Flight.md', selection: 'Lisbon' });
+    assert.deepEqual({ ...tr.snapshot(), at: 0 }, { appId: 'lithe:notes', title: 'Notes', item: '/home/a/Notes/Flight.md', selection: 'Lisbon', at: 0 });
+    // the quick search takes the focus: nothing is active, but the notes window is still the one being worked in
+    tr.windows({ windows: [{ id: 1, appId: 'lithe:notes', title: 'Notes' }], activeId: null });
+    assert.equal(tr.snapshot().selection, 'Lisbon');
+    // another app is focused: its (absent) report is what counts
+    tr.windows({ windows: [{ id: 1, appId: 'lithe:notes', title: 'Notes' }, { id: 2, appId: 'firefox.desktop', title: 'Docs' }], activeId: 2 });
+    assert.equal(tr.snapshot().item, null);
+    assert.equal(tr.snapshot().title, 'Docs');
+    tr.windows({ windows: [{ id: 1, appId: 'lithe:notes', title: 'Notes' }], activeId: 1 });
+    tr.report('lithe:notes', { selection: null });
+    assert.equal(tr.snapshot().selection, null);
+    assert.equal(tr.snapshot().item, '/home/a/Notes/Flight.md', 'a report only changes the fields it names');
+    tr.report('lithe:notes', { selection: 'x'.repeat(5000) });
+    assert.equal(tr.snapshot().selection!.length, 2000);
+    now += 7 * 60 * 60 * 1000;
+    assert.equal(tr.snapshot().item, null, 'an app that stopped reporting is not what is on screen');
+    tr.windows({ windows: [], activeId: null });
+    assert.equal(tr.snapshot().appId, null, 'the window closed');
+    assert.equal(describeContext({ appId: null, title: '', item: null, selection: null, at: 0 }, () => null), '');
+    assert.equal(describeContext({ appId: 'lithe:notes', title: 'Notes', item: '/a.md', selection: 'hi', at: 0 }, () => 'Notes'), 'App: Notes\nWindow: Notes\nOpen item: /a.md\nSelected text: hi');
+  });
+});
+
+/** Apps and a store for the tools to reach. */
+function suiteBridge(over: { access?: Partial<AppAccessMap>; active?: GraphApp[] } = {}) {
+  const log: string[] = [];
+  const box = {
+    access: { ...DEFAULT_APP_ACCESS, notes: 'allow', tasks: 'allow', monitor: 'allow', preview: 'allow', store: 'allow', ...over.access } as AppAccessMap,
+    active: over.active ?? (['notes', 'tasks', 'monitor', 'preview', 'store'] as GraphApp[]),
+  };
+  const apps: AppsBridge = {
+    state: () => ({ access: box.access, active: box.active }),
+    intent: async (req) => (log.push(`${req.app}.${req.verb} ${req.target ?? ''} ${req.content ?? ''}`.trim()), { ok: true, reply: `did ${req.app}.${req.verb}`, output: 'result' }),
+    screen: () => ({ app: 'notes', text: 'App: Notes\nWindow: Flight' }),
+    store: {
+      search: async (q) => `- VLC (package: vlc, source: apt) for ${q}`,
+      info: (pkg) => (pkg === 'vlc' ? { name: 'VLC', source: 'Debian APT', sizeBytes: 5 * 1024 ** 2, installed: false } : pkg === 'lithe-notes' ? { name: 'Notes', source: 'LitheOS', installed: true } : null),
+      install: async (p, s) => (log.push(`install ${s}:${p}`), { ok: true, message: `${p} installed` }),
+      remove: async (p, s, purge) => (log.push(`remove ${s}:${p}${purge ? ' purge' : ''}`), { ok: true, message: `${p} removed` }),
+    },
+  };
+  return { apps, log, box };
+}
+
+describe('moving, renaming, listing and deleting files by name', () => {
+  const put = (home: string, rel: string, text = 'x') => {
+    mkdirSync(path.dirname(path.join(home, rel)), { recursive: true });
+    writeFileSync(path.join(home, rel), text);
+  };
+  it('finds a file by its name without the extension, or in other letter case', () => {
+    const d = dir('locate');
+    writeFileSync(path.join(d, 'Success.txt'), '1');
+    writeFileSync(path.join(d, 'report.pdf'), '1');
+    writeFileSync(path.join(d, 'Budget.md'), '1');
+    writeFileSync(path.join(d, 'Budget.pdf'), '1');
+    writeFileSync(path.join(d, 'Holiday photos.zip'), '1');
+    const found = (name: string) => locateExisting(path.join(d, name));
+    assert.deepEqual(found('Success'), { ok: true, path: path.join(d, 'Success.txt'), via: 'extension', extension: '.txt' });
+    assert.deepEqual(found('Success.txt'), { ok: true, path: path.join(d, 'Success.txt'), via: 'exact', extension: '' });
+    assert.equal((found('success') as { path: string }).path, path.join(d, 'Success.txt'), 'other letter case');
+    assert.equal((found('REPORT') as { path: string }).path, path.join(d, 'report.pdf'));
+    assert.equal((found('Holiday') as { path: string }).path, path.join(d, 'Holiday photos.zip'), 'the one file that starts with it');
+    const two = found('Budget');
+    assert.equal(two.ok, false);
+    assert.equal((two as { reason: string }).reason, 'ambiguous', 'two extensions fit: never guess');
+    assert.deepEqual((two as { candidates: string[] }).candidates, ['Budget.md', 'Budget.pdf']);
+    const none = found('Taxes');
+    assert.deepEqual(none, { ok: false, reason: 'missing', candidates: [] });
+    assert.deepEqual(locateExisting(path.join(d, 'nowhere', 'x')), { ok: false, reason: 'missing', candidates: [] });
+    assert.deepEqual((found('Bud') as { candidates: string[] }).candidates, ['Budget.md', 'Budget.pdf'], 'nearby names are offered');
+  });
+  it('moves, renames, reads and deletes "~/Success" when only Success.txt exists', async () => {
+    const { r, home, audit } = runner(0);
+    put(home, 'Success.txt', 'well done');
+    mkdirSync(path.join(home, 'Documents/Done'), { recursive: true });
+    const read = await r.run({ tool: 'file.read', path: '~/Success' }, 'iris-5b');
+    assert.equal(read.status, 'done');
+    assert.equal(read.output, 'well done');
+    const rename = await r.run({ tool: 'file.move', from: '~/Success', to: '~/Victory' }, 'iris-5b');
+    assert.equal(rename.status, 'done', rename.reply);
+    assert.ok(existsSync(path.join(home, 'Victory.txt')), 'a new name without an extension keeps the old one');
+    assert.ok(!existsSync(path.join(home, 'Success.txt')));
+    assert.match(rename.reply, /Success\.txt/);
+    assert.match(rename.reply, /Found Success\.txt for “Success”/);
+    const into = await r.run({ tool: 'file.move', from: 'Victory', to: 'Documents/Done/' }, 'iris-5b');
+    assert.equal(into.status, 'done', into.reply);
+    assert.ok(existsSync(path.join(home, 'Documents/Done/Victory.txt')), 'into the folder, keeping its name');
+    const toFolder = await r.run({ tool: 'file.move', from: 'Documents/Done/Victory.txt', to: 'Documents' }, 'iris-5b');
+    assert.equal(toFolder.status, 'done');
+    assert.ok(existsSync(path.join(home, 'Documents/Victory.txt')), 'an existing folder as the destination');
+    const del = await r.run({ tool: 'file.delete', path: 'Documents/Victory' }, 'iris-5b');
+    assert.equal(del.status, 'done', del.reply);
+    assert.ok(!existsSync(path.join(home, 'Documents/Victory.txt')));
+    assert.deepEqual(audit.filter((a) => a.action === 'file.move').map((a) => a.result), ['done', 'done', 'done']);
+  });
+  it('lists the candidates instead of guessing, and says what is missing', async () => {
+    const { r, home, audit, host } = runner(0);
+    put(home, 'Budget.md');
+    put(home, 'Budget.pdf');
+    const two = await r.run({ tool: 'file.delete', path: 'Budget' }, 'iris-5b');
+    assert.equal(two.status, 'failed');
+    assert.equal(two.reason, 'ambiguous');
+    assert.match(two.reply, /- Budget\.md/);
+    assert.match(two.reply, /- Budget\.pdf/);
+    assert.ok(existsSync(path.join(home, 'Budget.md')) && existsSync(path.join(home, 'Budget.pdf')), 'nothing was deleted');
+    const gone = await r.run({ tool: 'file.move', from: 'Taxes', to: 'Documents' }, 'iris-5b');
+    assert.equal(gone.status, 'failed');
+    assert.equal(gone.reason, 'missing');
+    assert.ok(!host.did.some((d) => d.startsWith('trash')));
+    assert.deepEqual(audit.slice(-2).map((a) => `${a.action} ${a.result}`), ['file.delete failed', 'file.move failed'], 'a near miss is written down as a failed try, not a refusal');
+  });
+  it('never overwrites, never moves what is protected or leaves the home folder', async () => {
+    const { r, home } = runner(2, ['once', 'once', 'once', 'once', 'once']);
+    put(home, 'a.txt', 'A');
+    put(home, 'b.txt', 'B');
+    const clash = await r.run({ tool: 'file.move', from: 'a.txt', to: 'b.txt' }, 'iris-5b');
+    assert.equal(clash.reason, 'exists');
+    assert.equal(readFileSync(path.join(home, 'b.txt'), 'utf8'), 'B');
+    assert.equal((await r.run({ tool: 'file.move', from: 'Documents', to: 'Elsewhere' }, 'iris-5b')).reason, 'protected', 'Documents stays');
+    assert.equal((await r.run({ tool: 'file.move', from: 'a.txt', to: '/etc/a.txt' }, 'iris-5b')).reason, 'protected');
+    assert.equal((await r.run({ tool: 'file.move', from: '.ssh/id_ed25519', to: 'stolen' }, 'iris-5b')).reason, 'protected');
+    assert.equal((await r.run({ tool: 'file.move', from: 'a.txt', to: '.config/lithe/settings.json' }, 'iris-5b')).reason, 'protected');
+    assert.equal((await r.run({ tool: 'file.move', from: 'a.txt', to: 'missing-folder/a.txt' }, 'iris-5b')).reason, 'missing');
+    assert.equal((await r.run({ tool: 'file.move', from: '../../etc/passwd', to: 'x' }, 'iris-5b')).reason, 'protected');
+    assert.ok(existsSync(path.join(home, 'a.txt')));
+  });
+  it('asks before moving (above level 0), shows both paths, and refuses at level 3', async () => {
+    const { r, home, asked } = runner(2, ['once']);
+    put(home, 'Success.txt');
+    const moved = await r.run({ tool: 'file.move', from: 'Success', to: 'Documents' }, 'iris-5b');
+    assert.equal(moved.status, 'done');
+    assert.equal(asked.length, 1);
+    assert.match(asked[0]!, new RegExp(`${path.join(home, 'Success.txt').replace(/[.\\]/g, '\\$&')}\\n→ .*Documents`), 'the real file found, and where it goes');
+    const level2 = runner(2, ['deny']);
+    put(level2.home, 'q.txt');
+    assert.equal((await level2.r.run({ tool: 'file.move', from: 'q', to: 'Documents' }, 'iris-5b')).status, 'cancelled');
+    assert.ok(existsSync(path.join(level2.home, 'q.txt')));
+    const locked = runner(3);
+    put(locked.home, 'q.txt');
+    for (const call of [{ tool: 'file.move', from: 'q', to: 'Documents' }, { tool: 'file.list', path: '.' }] as IrisToolCall[]) assert.equal((await locked.r.run(call, 'iris-5b')).status, 'denied', call.tool);
+    const level0 = runner(0);
+    put(level0.home, 'q.txt');
+    assert.equal((await level0.r.run({ tool: 'file.move', from: 'q', to: 'Documents' }, 'iris-5b')).status, 'done');
+    assert.deepEqual(level0.asked, [], 'level 0 asks about nothing');
+  });
+  it('lists a folder, folders first, hiding what starts with a dot', async () => {
+    const { r, home } = runner(0);
+    put(home, 'zeta.txt');
+    put(home, 'alpha.md');
+    put(home, '.hidden');
+    const out = await r.run({ tool: 'file.list', path: '~' }, 'iris-5b');
+    assert.equal(out.status, 'done');
+    const lines = out.output!.split('\n');
+    assert.equal(lines[0], 'Documents/');
+    assert.ok(lines.indexOf('alpha.md') < lines.indexOf('zeta.txt'));
+    assert.ok(!lines.includes('.hidden'));
+    assert.equal((await r.run({ tool: 'file.list', path: 'zeta.txt' }, 'iris-5b')).status, 'failed', 'a file is not a folder');
+    assert.equal((await r.run({ tool: 'file.list', path: '.ssh' }, 'iris-5b')).status, 'done', 'level 0 may look anywhere in the home folder');
+    assert.equal((await runner(1).r.run({ tool: 'file.list', path: '.ssh' }, 'iris-5b')).reason, 'protected', 'from level 1, never into keys');
+  });
+  it('still creates files that do not exist and leaves exact names alone', async () => {
+    const { r, home } = runner(0);
+    put(home, 'notes.txt', 'old');
+    assert.equal((await r.run({ tool: 'file.write', path: 'brand-new', content: 'hello' }, 'iris-5b')).status, 'done');
+    assert.equal(readFileSync(path.join(home, 'brand-new'), 'utf8'), 'hello', 'a write never goes looking for another file');
+    assert.equal((await r.run({ tool: 'file.read', path: 'notes.txt' }, 'iris-5b')).output, 'old');
+  });
+  it('offers a model the new file tools exactly where the level allows them', () => {
+    const names = (level: number) => (modelTools(fromHelper(level), ALL) as { function: { name: string } }[]).map((t) => t.function.name);
+    for (const level of [0, 1]) for (const n of ['list_files', 'move_file', 'delete_file', 'read_file']) assert.ok(names(level).includes(n), `${n} at ${level}`);
+    // level 2: the policy table has no rows for reading or writing files, but deleting, and so moving, is allowed (asked)
+    assert.ok(names(2).includes('move_file') && !names(2).includes('list_files') && !names(2).includes('read_file'));
+    assert.ok(!names(3).includes('move_file') && !names(3).includes('list_files'));
+    assert.ok(!names(5).includes('move_file'));
+    assert.deepEqual(toCall('list_files', '{"path":"Documents"}', () => null), { tool: 'file.list', path: 'Documents' });
+    assert.deepEqual(toCall('move_file', '{"from":"~/Success","to":"~/Documents"}', () => null), { tool: 'file.move', from: '~/Success', to: '~/Documents' });
+    assert.equal(toCall('move_file', '{"from":"a"}', () => null), null);
+    assert.match(JSON.stringify(modelTools(fromHelper(0), ALL)), /never tell the user to type mv/);
+  });
+});
+
+describe('what Iris may do with an app, and with the Store', () => {
+  const intent = (app: GraphApp, verb: IntentVerb, target = 'x'): IrisToolCall => ({ tool: 'app.intent', app, verb, target, ...(verb === 'create' ? { content: 'body' } : {}) });
+  it('runs an allowed app intent and writes it to the log', async () => {
+    const s = suiteBridge();
+    const { r, audit } = runner(1, [], { apps: s.apps });
+    const res = await r.run(intent('notes', 'search', 'lisbon'), 'iris-5b', { source: 'spotlight' });
+    assert.equal(res.status, 'done');
+    assert.equal(res.output, 'result');
+    assert.deepEqual(s.log, ['notes.search lisbon']);
+    assert.deepEqual(audit.at(-1), { engine: 'iris-5b', action: 'app.intent', target: 'notes.search lisbon', approval: 'not-needed', result: 'done', level: 1, source: 'spotlight' });
+  });
+  it('asks when the app is on Ask, for reading and for creating, and not for opening', async () => {
+    const s = suiteBridge({ access: { notes: 'ask' } });
+    const { r, asked } = runner(1, ['once', 'once'], { apps: s.apps });
+    assert.equal((await r.run(intent('notes', 'open'), 'iris-5b')).status, 'done');
+    assert.deepEqual(asked, [], 'opening an app is no read of its records');
+    assert.equal((await r.run(intent('notes', 'summarize'), 'iris-5b')).status, 'done');
+    assert.equal((await r.run(intent('notes', 'create', 'Idea'), 'iris-5b')).status, 'done');
+    assert.equal(asked.length, 2);
+    assert.match(asked[1]!, /Create in Notes: Idea/);
+    assert.match(asked[1]!, /body/, 'everything that would be written is shown');
+  });
+  it('refuses a blocked app and one that is not installed, whatever else is allowed', async () => {
+    const s = suiteBridge({ access: { notes: 'block' }, active: ['notes', 'tasks'] });
+    const { r, audit } = runner(0, [], { apps: s.apps });
+    const blocked = await r.run(intent('notes', 'search'), 'iris-5b');
+    assert.equal(blocked.reason, 'app');
+    assert.match(blocked.reply, /blocked for Iris/);
+    const missing = await r.run(intent('monitor', 'summarize'), 'iris-5b');
+    assert.equal(missing.reason, 'noapp');
+    assert.match(missing.reply, /isn't installed/);
+    assert.deepEqual(s.log, [], 'nothing reached an app');
+    assert.deepEqual(audit.map((a) => `${a.approval}/${a.result}`), ['blocked/denied', 'blocked/denied']);
+    assert.equal((await runner(0).r.run(intent('notes', 'open'), 'iris-5b')).reason, 'noapp', 'without a bridge there are no apps');
+  });
+  it('follows the security level: free at 0, asks to change at 2, none from 3', async () => {
+    const free = runner(0, [], { apps: suiteBridge().apps });
+    assert.equal((await free.r.run(intent('tasks', 'create', 'Pack'), 'iris-5b')).status, 'done');
+    assert.deepEqual(free.asked, []);
+    const two = runner(2, ['once'], { apps: suiteBridge().apps });
+    assert.equal((await two.r.run(intent('tasks', 'search'), 'iris-5b')).status, 'done', 'reading at Standard');
+    assert.deepEqual(two.asked, []);
+    assert.equal((await two.r.run(intent('tasks', 'create', 'Pack'), 'iris-5b')).status, 'done');
+    assert.equal(two.asked.length, 1, 'a change is asked about at Standard');
+    for (const level of [3, 4, 5]) {
+      const locked = runner(level, [], { apps: suiteBridge().apps });
+      for (const verb of ['search', 'create'] as const) assert.equal((await locked.r.run(intent('tasks', verb), 'iris-5b')).status === 'done', false, `${verb} at ${level}`);
+    }
+    assert.equal((await runner(3, [], { apps: suiteBridge().apps }).r.run(intent('notes', 'open'), 'iris-5b')).status, 'done', 'opening an app is like launching one');
+  });
+  it('lets the app switches decide on their own once Iris stops following the level', async () => {
+    const own = (apps: Partial<AppAccessMap>) => {
+      const s = suiteBridge({ access: apps });
+      const t = runner(3, ['once', 'once'], { apps: s.apps });
+      t.box.policy = customPolicy({ read_files: 'block', write_files: 'block', run_commands: 'block', network_access: 'block', ui_toggles: 'block', system_settings: 'allow', voice_wake: 'block', model_downloads: 'block' }, 3);
+      return { ...t, s };
+    };
+    const allowed = own({ notes: 'allow' });
+    assert.equal((await allowed.r.run(intent('notes', 'create', 'Idea'), 'iris-5b')).status, 'done', 'file switches off, the app is still on');
+    assert.deepEqual(allowed.asked, []);
+    const ask = own({ notes: 'ask' });
+    assert.equal((await ask.r.run(intent('notes', 'search'), 'iris-5b')).status, 'done');
+    assert.equal(ask.asked.length, 1);
+    assert.equal((await own({ notes: 'block' }).r.run(intent('notes', 'search'), 'iris-5b')).reason, 'app');
+  });
+  it('shows what is on screen only for an app that allows it', async () => {
+    const s = suiteBridge();
+    const { r } = runner(1, [], { apps: s.apps });
+    const out = await r.run({ tool: 'screen.context' }, 'iris-5b');
+    assert.equal(out.status, 'done');
+    assert.match(out.output!, /Window: Flight/);
+    s.box.access.notes = 'block';
+    assert.equal((await r.run({ tool: 'screen.context' }, 'iris-5b')).reason, 'app');
+  });
+  it('searches the store freely and installs only with an approval card that says what, from where and how big', async () => {
+    const s = suiteBridge({ access: { store: 'ask' } });
+    const { r, asked, audit } = runner(2, ['once', 'once', 'deny'], { apps: s.apps });
+    const found = await r.run({ tool: 'store.search', query: 'video player' }, 'iris-5b');
+    assert.equal(found.status, 'done', 'reading is free at Standard');
+    assert.match(found.output!, /VLC/);
+    assert.equal(asked.length, 1, 'with the store on Ask even a search asks');
+    s.box.access.store = 'allow';
+    const ok = await r.run({ tool: 'store.install', packageName: 'vlc', source: 'apt' }, 'iris-5b');
+    assert.equal(ok.status, 'done');
+    assert.deepEqual(s.log, ['install apt:vlc']);
+    assert.match(asked[1]!, /Install VLC \(Debian APT · 5 MB\)/);
+    const declined = await r.run({ tool: 'store.install', packageName: 'vlc', source: 'apt' }, 'iris-5b');
+    assert.equal(declined.status, 'cancelled');
+    assert.equal(s.log.length, 1);
+    assert.deepEqual(audit.filter((a) => a.action === 'store.install').map((a) => `${a.approval}/${a.result}`), ['approved/done', 'declined/cancelled']);
+    assert.equal((await r.run({ tool: 'store.install', packageName: 'nope', source: 'apt' }, 'iris-5b')).status === 'done', false);
+  });
+  it('never removes the core desktop, and asks before removing anything else', async () => {
+    const s = suiteBridge({ access: { store: 'ask' } });
+    const { r, asked } = runner(0, ['once'], { apps: s.apps });
+    for (const pkg of ['lithe-shell', 'lithe-settings', 'lithe-store', 'lithe-files', 'lithe-terminal', 'lithe-iris', 'network-manager', 'xserver-xorg-core']) {
+      const res = await r.run({ tool: 'store.remove', packageName: pkg, source: 'apt', purgeData: false }, 'iris-5b');
+      assert.equal(res.reason, 'protected', pkg);
+    }
+    assert.deepEqual(s.log, []);
+    const ok = await r.run({ tool: 'store.remove', packageName: 'lithe-notes', source: 'lithe', purgeData: true }, 'iris-5b');
+    assert.equal(ok.status, 'done');
+    assert.deepEqual(s.log, ['remove lithe:lithe-notes purge']);
+    assert.equal(asked.length, 1, 'with the store on Ask, removing software is asked about even at level 0');
+    assert.match(asked[0]!, /Remove Notes \(LitheOS\) and delete its data/);
+  });
+  it('holds installs to the level and to "system settings" when Iris has its own rules', async () => {
+    const s = suiteBridge();
+    for (const level of [3, 4]) assert.equal((await runner(level, ['once'], { apps: s.apps }).r.run({ tool: 'store.install', packageName: 'vlc', source: 'apt' }, 'iris-5b')).status === 'done', false, `level ${level}`);
+    const own = (sys: IrisAccess) => {
+      const t = runner(3, ['once'], { apps: s.apps });
+      t.box.policy = customPolicy({ read_files: 'allow', write_files: 'allow', run_commands: 'block', network_access: 'allow', ui_toggles: 'allow', system_settings: sys, voice_wake: 'block', model_downloads: 'allow' }, 3);
+      return t;
+    };
+    assert.equal((await own('block').r.run({ tool: 'store.install', packageName: 'vlc', source: 'apt' }, 'iris-5b')).reason, 'custom');
+    assert.equal((await own('allow').r.run({ tool: 'store.install', packageName: 'vlc', source: 'apt' }, 'iris-5b')).status, 'done');
+    assert.equal(validCall({ tool: 'store.install', packageName: '--force', source: 'apt' }), null, 'a name that could be an option');
+    assert.equal(validCall({ tool: 'store.install', packageName: 'a b', source: 'apt' }), null);
+    assert.equal(validCall({ tool: 'store.install', packageName: 'x', source: 'snap' }), null);
+    assert.equal(validCall({ tool: 'store.install', packageName: 'org.gimp.GIMP', source: 'flatpak' })?.tool, 'store.install');
+  });
+  it('tells a model about the apps that are installed, allowed and not blocked', () => {
+    const names = (policy: IrisPolicy, apps?: { access: AppAccessMap; active: GraphApp[] }) => (modelTools(policy, ALL, apps) as { function: { name: string; parameters: { properties: { app?: { enum: string[] } } } } }[]);
+    const everything = { access: { ...DEFAULT_APP_ACCESS, notes: 'allow', tasks: 'ask', monitor: 'allow', preview: 'allow', store: 'allow' } as AppAccessMap, active: ['notes', 'tasks', 'monitor', 'preview', 'store'] as GraphApp[] };
+    const at1 = names(fromHelper(1), everything);
+    assert.deepEqual(at1.find((t) => t.function.name === 'app_intent')!.function.parameters.properties.app!.enum, ['notes', 'tasks', 'monitor', 'preview']);
+    for (const n of ['store_search', 'store_install', 'store_remove', 'screen_context']) assert.ok(at1.some((t) => t.function.name === n), n);
+    assert.ok(!names(fromHelper(1)).some((t) => ['app_intent', 'store_search', 'screen_context'].includes(t.function.name)), 'no apps given, no app tools');
+    const blocked = names(fromHelper(1), { ...everything, access: { ...everything.access, notes: 'block', tasks: 'block', monitor: 'block', preview: 'block' } });
+    assert.ok(!blocked.some((t) => t.function.name === 'app_intent'));
+    const removed = names(fromHelper(1), { ...everything, active: ['tasks'] });
+    assert.deepEqual(removed.find((t) => t.function.name === 'app_intent')!.function.parameters.properties.app!.enum, ['tasks']);
+    assert.ok(!removed.some((t) => t.function.name === 'store_install'), 'the store is not installed');
+    assert.ok(!names(fromHelper(3), everything).some((t) => t.function.name === 'store_install'), 'level 3: no installing');
+    assert.ok(names(fromHelper(3), everything).some((t) => t.function.name === 'app_intent'), 'level 3 still opens apps');
+    assert.deepEqual(
+      names(fromHelper(3), everything).find((t) => t.function.name === 'app_intent')!.function.parameters.properties.app!.enum,
+      ['notes', 'tasks', 'monitor', 'preview']
+    );
+    const prompt = permissionsPrompt(fromHelper(1), ALL, everything);
+    assert.match(prompt, /- app notes: Allow/);
+    assert.match(prompt, /- app tasks: Ask/);
+    assert.match(prompt, /- app store: Allow/);
+    assert.deepEqual(toCall('app_intent', '{"app":"tasks","verb":"create","target":"Call Anna","due":"2026-12-05","flagged":true}', () => null), {
+      tool: 'app.intent', app: 'tasks', verb: 'create', target: 'Call Anna', options: { due: '2026-12-05', flagged: 'true' },
+    });
+    assert.deepEqual(toCall('store_install', '{"package":"vlc","source":"apt"}', () => null), { tool: 'store.install', packageName: 'vlc', source: 'apt' });
+    assert.equal(toCall('app_intent', '{"app":"mail","verb":"open"}', () => null), null);
+  });
+  it('has every translation the new tools and apps need, in three languages', () => {
+    const want = [
+      ...['missing', 'ambiguous', 'exists', 'app', 'noapp', 'candidates'].map((k) => `iris.deny.${k}`),
+      ...['open', 'search', 'create', 'summarize'].map((v) => `iris.do.intent.${v}`),
+      ...GRAPH_APPS.flatMap((a) => [`iris.app.${a}`, `iris.app.${a}.desc`]),
+      ...['lithe', 'edition', 'apt', 'flatpak', 'all'].map((s) => `store.source.${s}`),
+      ...['resolving', 'downloading', 'installing', 'removing'].map((s) => `store.stage.${s}`),
+      ...NATIVE_APPS.flatMap((a) => [a.nameKey, a.summaryKey]),
+      ...['today', 'scheduled', 'flagged', 'all', 'done'].map((v) => `tasks.empty.${v}`),
+      ...['monitor.kill.title', 'monitor.kill.message', 'monitor.quit.title', 'monitor.quit.message', 'store.installed', 'store.removed', 'store.updated', 'store.remove.message', 'store.remove.message.data'],
+      ...EDITIONS.map((e) => `inst.edition.${e.id}`),
+    ];
+    const missing = want.filter((k) => !(k in en) || !(k in es) || !(k in ca));
+    assert.deepEqual(missing, []);
+    // each of the apps the user can install has a name and a line about it in every language
+    for (const lang of ['en', 'es', 'ca'] as const) for (const a of NATIVE_APPS.filter((n) => !n.planned)) assert.notEqual(translate(lang, a.nameKey), a.nameKey, `${lang} ${a.id}`);
+  });
+});
+
+describe('routing file and app work to a model that calls tools', () => {
+  it('recognises work on files, notes, tasks and apps in three languages, and leaves chat alone', () => {
+    for (const yes of [
+      'move ~/Success to ~/Documents',
+      'rename Success.txt to Victory',
+      'delete the file called report',
+      'create a note about my trip',
+      'add a task to call Anna',
+      'install vlc from the app store',
+      'show which process is using my vram',
+      'mueve el archivo Success a Documentos',
+      'borra la carpeta de descargas',
+      'crea una nota con la lista de la compra',
+      'esborra el fitxer Success',
+      'mou ~/Success a Documents',
+      'afegeix una tasca per trucar a l\'Anna',
+      'open /etc/hosts',
+    ]) assert.equal(wantsTools(yes), true, yes);
+    for (const no of ['tell me a story', 'what is the capital of France', 'explain how photosynthesis works', 'hola, ¿cómo estás?', 'quina hora és', 'summarize the plot of Hamlet']) assert.equal(wantsTools(no), false, no);
+  });
+  it('picks a tool-calling tier for file work, if one is downloaded and fits', () => {
+    const big = { ram: 64 * 1024 ** 3, vram: 24 * 1024 ** 3, gpu: 'x' };
+    const card8 = { ram: 16 * 1024 ** 3, vram: 8 * 1024 ** 3, gpu: 'x' };
+    assert.equal(IRIS_TIERS.find((t) => t.id === 'iris-1b')!.reliableTools, false);
+    for (const t of ['iris-5b', 'iris-13b', 'iris-27b']) assert.equal(IRIS_TIERS.find((x) => x.id === t)!.reliableTools, true, t);
+    const all = ['iris-1b', 'iris-5b', 'iris-13b'] as const;
+    assert.equal(pickTier('light', all, big, true), 'iris-1b', 'a quick question: the lightest');
+    assert.equal(pickTier('light', all, big, true, true), 'iris-5b', 'file work: not Spark');
+    assert.equal(pickTier('standard', all, big, true, true), 'iris-5b');
+    assert.equal(pickTier('heavy', all, big, true, true), 'iris-13b');
+    assert.equal(pickTier('light', ['iris-1b', 'iris-13b'], card8, true, true), 'iris-1b', 'a tier the card can not hold is not chosen: Spark is all that is left');
+    assert.equal(pickTier('light', ['iris-1b'], big, true, true), 'iris-1b', 'only Spark downloaded: it is still used');
+    assert.equal(pickTier('light', [], big, true, true), null);
+  });
+  it('sends file work to a tool-calling tier in IrisAI (Auto) and in the quick search', async () => {
+    const c = await chatWith(1, { installed: ['iris-1b', 'iris-5b'] });
+    try {
+      await c.core.switchModel('auto');
+      await c.chat.send('tell me a story');
+      assert.equal(c.last().engine, 'iris-1b');
+      await c.chat.send('move ~/Success to ~/Documents');
+      assert.equal(c.last().engine, 'iris-5b', 'IrisAI on Auto');
+      // the quick search takes the lightest model, unless the message is file work
+      assert.deepEqual(c.core.chatTier(true, { text: 'what is a kernel', attachments: 0, attachedChars: 0 }), { tier: 'iris-1b' });
+      assert.deepEqual(c.core.chatTier(true, { text: 'rename Success to Victory', attachments: 0, attachedChars: 0 }), { tier: 'iris-5b' });
+      // a tier chosen by hand is respected, with a flag that it calls tools poorly
+      await c.core.switchModel('iris-1b');
+      assert.deepEqual(c.core.chatTier(false, { text: 'delete the file report', attachments: 0, attachedChars: 0 }), { tier: 'iris-1b', weakTools: true });
+    } finally {
+      await c.end();
+    }
+  });
+  it('tells a model in its system prompt to do the work, not to explain it', async () => {
+    const c = await chatWith(1, { installed: ['iris-5b'] });
+    try {
+      const prompt = (c.chat as unknown as { systemPrompt(t: string): { content: string } }).systemPrompt('iris-5b').content;
+      assert.match(prompt, /Never tell the user to type mv, cp, rm, ls/);
+      assert.match(prompt, /list_files, read_file, write_file, move_file/);
+    } finally {
+      await c.end();
+    }
+  });
+});
+
+describe('tasks', () => {
+  const day = (s: string) => new Date(`${s}T10:00:00`);
+  const task = (over: Partial<TaskItem>): TaskItem => ({ id: 'x', title: 'T', notes: '', due: null, flagged: false, done: false, doneAt: 0, created: 1, fromNote: null, ...over });
+  it('reads and checks due dates', () => {
+    assert.deepEqual(parseDue('2026-12-05'), { day: '2026-12-05', time: null });
+    assert.deepEqual(parseDue('2026-12-05T08:30'), { day: '2026-12-05', time: '08:30' });
+    for (const bad of ['2026-02-31', '2026-13-01', '2026-12-05T24:00', '2026-12-05T08:60', 'tomorrow', '', null, undefined, '12/05/2026']) assert.equal(parseDue(bad as string), null, String(bad));
+    assert.equal(normalizeDue(' 2026-12-05 '), '2026-12-05');
+    assert.equal(normalizeDue('nope'), null);
+    assert.equal(dayOf(day('2026-03-09')), '2026-03-09');
+    assert.equal(dueDate('2026-12-05T08:30')!.getHours(), 8);
+    assert.equal(dueDate('2026-12-05')!.getHours(), 23, 'a whole-day task is due at the end of the day');
+  });
+  it('sorts tasks into Today, Scheduled, Flagged, All and Done', () => {
+    const now = day('2026-12-05');
+    const list = [
+      task({ id: 'late', due: '2026-12-01' }),
+      task({ id: 'today', due: '2026-12-05' }),
+      task({ id: 'soon', due: '2026-12-06T09:00', flagged: true }),
+      task({ id: 'none' }),
+      task({ id: 'star', flagged: true }),
+      task({ id: 'done', due: '2026-12-05', done: true, doneAt: 5 }),
+    ];
+    const ids = (v: TaskView) => sortTasks(list.filter((t) => inView(t, v, now)), v).map((t) => t.id);
+    assert.deepEqual(ids('today'), ['late', 'today'], 'overdue counts as today');
+    assert.deepEqual(ids('scheduled'), ['late', 'today', 'soon']);
+    assert.deepEqual(ids('flagged').sort(), ['soon', 'star']);
+    assert.deepEqual(ids('all').length, 5);
+    assert.deepEqual(ids('done'), ['done']);
+    assert.deepEqual(counts(list, now), { today: 2, scheduled: 3, flagged: 2, all: 5, done: 1 });
+    assert.equal(isOverdue(task({ due: '2026-12-05' }), now), false, 'due today is not overdue');
+    assert.equal(isOverdue(task({ due: '2026-12-04' }), now), true);
+    assert.equal(isOverdue(task({ due: '2026-12-04', done: true }), now), false);
+  });
+  it('takes the open checklist items out of a note', () => {
+    const md = '# Trip\n\n- [ ] book hotel in Lisbon\n- [x] pay deposit\n* [ ] call Anna\nTODO: renew passport\ntodo: renew passport\nPendiente: comprar billetes\n  - [ ] nested item\n- [ ]\nnot a task\n';
+    assert.deepEqual(extractTaskTitles(md), ['book hotel in Lisbon', 'call Anna', 'renew passport', 'comprar billetes', 'nested item']);
+    assert.deepEqual(extractTaskTitles(''), []);
+  });
+  it('keeps tasks between runs, completes and removes them, and describes them for the graph', () => {
+    const file = path.join(dir('tasks'), 'sub', 'tasks.json');
+    let now = 1000;
+    const s = new TaskStore(file, () => now);
+    const a = s.add('  Call   Anna ', { due: '2026-12-05T09:00', flagged: true, fromNote: '/n/Trip.md' })!;
+    assert.equal(a.title, 'Call Anna');
+    assert.equal(s.add('   '), null);
+    assert.equal(s.add('x', { due: 'someday' })!.due, null, 'an invalid date is no date');
+    now = 2000;
+    assert.equal(s.update(a.id, { done: true })!.doneAt, 2000);
+    assert.equal(s.update(a.id, { done: false })!.doneAt, 0);
+    assert.equal(s.update(a.id, { title: '   ' })!.title, 'Call Anna', 'an empty title is ignored');
+    assert.equal(s.update('nope', { done: true }), null);
+    s.update(a.id, { done: true, notes: 'ring twice' });
+    const again = new TaskStore(file, () => now);
+    assert.deepEqual(again.all().map((t) => [t.title, t.done, t.flagged, t.due, t.fromNote, t.notes]), [['Call Anna', true, true, '2026-12-05T09:00', '/n/Trip.md', 'ring twice'], ['x', false, false, null, null, '']]);
+    const e = TaskStore.entity(again.get(a.id)!);
+    assert.equal(e.kind, 'Task');
+    assert.match(e.body, /ring twice/);
+    assert.match(e.body, /due 2026-12-05T09:00/);
+    assert.equal(again.clearDone().length, 1);
+    assert.equal(again.all().length, 1);
+    assert.equal(again.remove(again.all()[0]!.id), true);
+    assert.equal(again.remove('nope'), false);
+    writeFileSync(file, '{ not json');
+    assert.deepEqual(new TaskStore(file).all(), [], 'a damaged file is an empty list, not a crash');
+  });
+});
+
+describe('notes on disk', () => {
+  it('only reaches .md files inside the notes folder, links followed', () => {
+    const root = dir('notes-root');
+    const outside = dir('notes-outside');
+    writeFileSync(path.join(outside, 'secret.md'), 'no');
+    writeFileSync(path.join(root, 'ok.md'), 'yes');
+    symlinkSync(outside, path.join(root, 'link'));
+    assert.equal(notePath(root, path.join(root, 'ok.md')), realpathSync(path.join(root, 'ok.md')));
+    for (const bad of [path.join(root, 'ok.txt'), path.join(root, '..', 'x.md'), path.join(outside, 'secret.md'), path.join(root, 'link', 'secret.md'), 'ok.md', '', path.join(root, 'a\0.md')]) assert.equal(notePath(root, bad), null, bad);
+  });
+  it('makes safe, free file names and short previews', () => {
+    assert.equal(fileNameFor('Trip / plan: v2?'), 'Trip plan v2');
+    assert.equal(fileNameFor('../../etc/passwd'), 'etc passwd');
+    assert.equal(fileNameFor('...'), 'Untitled');
+    assert.equal(fileNameFor('x'.repeat(200)).length, 80);
+    const d = dir('notes-names');
+    assert.equal(freeName(d, 'Idea'), path.join(d, 'Idea.md'));
+    writeFileSync(path.join(d, 'Idea.md'), '');
+    assert.equal(freeName(d, 'Idea'), path.join(d, 'Idea 2.md'));
+    assert.equal(previewOf('\n\n## **Big** `idea`\nmore'), 'Big idea');
+    assert.equal(previewOf('- [ ] call Anna'), 'call Anna');
+    assert.equal(previewOf(''), '');
+  });
+  it('lists notes newest first, saves atomically and indexes them', () => {
+    const root = dir('notes-list');
+    assert.equal(writeNote(path.join(root, 'old.md'), '# Old\nolder text'), true);
+    assert.equal(writeNote(path.join(root, 'sub', 'new.md'), '# New\nflight to Lisbon'), true);
+    writeFileSync(path.join(root, 'ignore.txt'), 'x');
+    writeFileSync(path.join(root, '.hidden.md'), 'x');
+    const t = new Date(Date.now() + 5000);
+    utimesSync(path.join(root, 'sub', 'new.md'), t, t);
+    const list = listNotes(root);
+    assert.deepEqual(list.map((n) => n.name), ['new', 'old']);
+    assert.equal(list[0]!.preview, 'New');
+    assert.deepEqual(readdirSync(root).filter((n) => n.includes('lithe-save')), [], 'no half-written files left');
+    assert.equal(writeNote(path.join(root, 'huge.md'), 'x'.repeat(2 * 1024 * 1024)), false);
+    const g = new PersonalGraph(':memory:');
+    for (const n of list) g.upsert(noteEntity(n.path, readFileSync(n.path, 'utf8'), n.updated));
+    assert.deepEqual(g.search({ text: 'lisbon', app: 'notes' }).map((h) => h.entity.title), ['new']);
+    g.close();
+  });
+});
+
+describe('Monitor readings', () => {
+  it('reads /proc/<pid>/stat even when the name holds spaces and parentheses', () => {
+    const line = '1234 (Web Content (x)) S 1 1234 1234 0 -1 4194560 1000 0 0 0 150 50 0 0 20 0 7 0 100 1000000 2000 18446744073709551615';
+    assert.deepEqual(parseStat(line), { name: 'Web Content (x)', ppid: 1, ticks: 200, threads: 7 });
+    assert.equal(parseStat('garbage'), null);
+    assert.deepEqual(parseStatus('Name:\tx\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t   2048 kB\n'), { rss: 2048 * 1024, uid: 1000 });
+    assert.deepEqual(parseStatus('Name:\tkthreadd\n'), { rss: 0, uid: -1 });
+    assert.equal(totalTicks('cpu  100 10 50 800 20 0 5 0 0 0\ncpu0 1 1 1 1'), 985);
+    assert.equal(cpuPercent(50, 400, 4), 50, '50 of 400 ticks on 4 cores is half a core');
+    assert.equal(cpuPercent(0, 400, 4), 0);
+    assert.equal(cpuPercent(10, 0, 4), 0);
+  });
+  it('reads nvidia-smi: the card, its video memory and what each process holds', () => {
+    const xml = `<?xml version="1.0"?><nvidia_smi_log><gpu id="00000000:01:00.0"><product_name>NVIDIA GeForce RTX 3070 Ti</product_name>
+      <fb_memory_usage><total>8192 MiB</total><used>3071 MiB</used><free>5000 MiB</free></fb_memory_usage>
+      <utilization><gpu_util>23 %</gpu_util></utilization><temperature><gpu_temp>51 C</gpu_temp></temperature>
+      <processes><process_info><pid>2201</pid><type>C+G</type><process_name>/usr/lib/firefox-esr/firefox-esr</process_name><used_memory>920 MiB</used_memory></process_info>
+      <process_info><pid>877</pid><type>G</type><used_memory>N/A</used_memory></process_info></processes></gpu></nvidia_smi_log>`;
+    const { gpus, usage } = parseNvidiaXml(xml);
+    assert.equal(gpus.length, 1);
+    assert.deepEqual({ ...gpus[0]!, vramTotal: gpus[0]!.vramTotal / 1024 ** 2, vramUsed: gpus[0]!.vramUsed / 1024 ** 2 }, { name: 'NVIDIA GeForce RTX 3070 Ti', usage: 0.23, vramUsed: 3071, vramTotal: 8192, temp: 51 });
+    assert.equal(usage.get(2201), 920 * 1024 ** 2);
+    assert.equal(usage.has(877), false, '"N/A" is no number');
+    assert.deepEqual(parseNvidiaXml('<nvidia_smi_log></nvidia_smi_log>').gpus, []);
+  });
+  it('reads failed services', () => {
+    const out = '● cups.service loaded failed failed CUPS Scheduler\n● foo.service loaded failed failed Foo daemon, with words\n\n';
+    assert.deepEqual(parseFailedUnits(out), [
+      { name: 'cups.service', active: 'failed', sub: 'failed', description: 'CUPS Scheduler' },
+      { name: 'foo.service', active: 'failed', sub: 'failed', description: 'Foo daemon, with words' },
+    ]);
+    assert.deepEqual(parseFailedUnits(''), []);
+  });
+  it('answers "which app is using my VRAM?" in the right order', () => {
+    const p = (pid: number, name: string, cpu: number, mem: number, vram: number | null) => ({ pid, name, cpu, mem, user: 'a', vram, threads: 1 });
+    const snap = { at: 1, fake: false, gpus: [], failedUnits: [], processes: [p(1, 'systemd', 0, 10 * 1024 ** 2, null), p(2, 'firefox', 20, 900 * 1024 ** 2, 800 * 1024 ** 2), p(3, 'llama-server', 1, 5000 * 1024 ** 2, 4900 * 1024 ** 2), p(4, 'code', 9, 600 * 1024 ** 2, null)] };
+    assert.match(describeProcesses(snap, 'vram', 1)[0]!, /llama-server.*VRAM 4900 MB/);
+    assert.match(describeProcesses(snap, 'memory', 1)[0]!, /llama-server/);
+    assert.match(describeProcesses(snap, '', 1)[0]!, /firefox/);
+    assert.deepEqual(describeProcesses(snap, 'cod').length, 1);
+    assert.equal(describeProcesses(snap, 'nothing-like-this').length, 0);
+  });
+  it('lets a person end their own processes and never LitheOS itself or what it started', () => {
+    const procs = [
+      { pid: 1, ppid: 0, uid: 0 },
+      { pid: 100, ppid: 1, uid: 1000 }, // LitheOS
+      { pid: 101, ppid: 100, uid: 1000 }, // its GPU process
+      { pid: 102, ppid: 101, uid: 1000 }, // deeper
+      { pid: 200, ppid: 1, uid: 1000 }, // Firefox
+      { pid: 201, ppid: 200, uid: 1000 }, // a tab
+      { pid: 300, ppid: 1, uid: 0 }, // root's
+    ];
+    for (const pid of [200, 201]) assert.equal(mayEnd(pid, 1000, procs, 100), true, String(pid));
+    for (const pid of [1, 100, 101, 102, 300, 999, 0, -5, 1.5, NaN]) assert.equal(mayEnd(pid, 1000, procs, 100), false, String(pid));
+  });
+});
+
+describe('Preview', () => {
+  it('knows what it can show', () => {
+    assert.equal(kindOf('/a/photo.JPG').kind, 'image');
+    assert.equal(kindOf('/a/doc.pdf').kind, 'pdf');
+    assert.equal(kindOf('/a/notes.md').kind, 'markdown');
+    assert.equal(kindOf('/a/run.sh').kind, 'text');
+    assert.equal(kindOf('/a/Makefile').kind, 'text');
+    assert.equal(kindOf('/a/song.flac').kind, 'audio');
+    assert.equal(kindOf('/a/movie.webm').kind, 'video');
+    assert.equal(kindOf('/a/archive.zip').kind, 'other');
+  });
+  it('describes a file, with its neighbours for the arrow keys', () => {
+    const d = dir('preview');
+    writeFileSync(path.join(d, 'a.png'), Buffer.from([137, 80]));
+    writeFileSync(path.join(d, 'b.md'), '# Title\ntext');
+    writeFileSync(path.join(d, 'c.zip'), 'x');
+    writeFileSync(path.join(d, 'd.txt'), 'last');
+    writeFileSync(path.join(d, 'bin.txt'), Buffer.from([65, 0, 66]));
+    writeFileSync(path.join(d, '.hidden.png'), 'x');
+    const b = describeFile(path.join(d, 'b.md'))!;
+    assert.deepEqual({ kind: b.kind, text: b.text, size: b.size }, { kind: 'markdown', text: '# Title\ntext', size: 12 });
+    assert.deepEqual(b.neighbours, { prev: path.join(d, 'a.png'), next: path.join(d, 'bin.txt') });
+    assert.equal(describeFile(path.join(d, 'd.txt'))!.neighbours.next, null);
+    assert.equal(describeFile(path.join(d, 'bin.txt'))!.kind, 'other', 'a text file with a NUL byte is not text');
+    assert.equal(describeFile(d), null, 'a folder');
+    assert.equal(describeFile(path.join(d, 'missing.txt')), null);
+  });
+  it('keeps only valid annotations, in range', () => {
+    const good = { page: 2, kind: 'highlight', x: 0.1, y: 0.2, w: 0.3, h: 0.05, text: 'hi', color: '#ffd60a' };
+    assert.deepEqual(cleanAnnotations([good, { ...good, kind: 'note', color: 'red', text: 'n'.repeat(2000) }]).map((a) => [a.kind, a.color, a.text.length]), [['highlight', '#ffd60a', 2], ['note', '#ffd60a', 1000]]);
+    for (const bad of [{ ...good, page: 0 }, { ...good, page: 1.5 }, { ...good, kind: 'stamp' }, { ...good, x: 1.2 }, { ...good, w: -1 }, { ...good, h: NaN }, null, 'x']) assert.deepEqual(cleanAnnotations([bad]), [], JSON.stringify(bad));
+    assert.deepEqual(cleanAnnotations('nope'), []);
+    assert.equal(cleanAnnotations(Array.from({ length: 800 }, () => good)).length, 500);
+  });
+});
+
+describe('the Store: catalogues and what can never be removed', () => {
+  it('reads Debian applications from AppStream, skipping translations and what is not an app', () => {
+    const xml = `<components version="0.16">
+      <component type="desktop-application"><id>org.videolan.VLC</id><pkgname>vlc</pkgname><name>VLC</name><name xml:lang="es">VLC es</name>
+        <summary>Multimedia player</summary><summary xml:lang="ca">Reproductor</summary>
+        <categories><category>AudioVideo</category><category>Player</category></categories><keywords><keyword>video</keyword></keywords>
+        <icon type="stock">vlc</icon></component>
+      <component type="font"><id>fonts-x</id><name>A font</name></component>
+      <component type="desktop-application"><id>org.gimp.GIMP</id><pkgname>gimp</pkgname><name>GIMP &amp; friends</name><summary>Image editor</summary></component>
+      <component type="desktop-application"><id>no.name</id></component></components>`;
+    const apps = parseAppstream(xml);
+    assert.deepEqual(apps.map((a) => [a.id, a.pkg, a.name, a.summary]), [['org.videolan.VLC', 'vlc', 'VLC', 'Multimedia player'], ['org.gimp.GIMP', 'gimp', 'GIMP & friends', 'Image editor']]);
+    assert.deepEqual(apps[0]!.categories, ['AudioVideo', 'Player']);
+    assert.deepEqual(apps[0]!.keywords, ['video']);
+    assert.equal(apps[0]!.icon, 'vlc');
+  });
+  it('reads installed packages, updates, Flatpaks and download sizes', () => {
+    assert.deepEqual([...parseDpkgInstalled('vlc\t3.0.21-1\tii \ngimp\t2.10\trc \nbash\t5.2\tii ')], [['vlc', '3.0.21-1'], ['bash', '5.2']]);
+    const up = parseUpgradable('Listing... Done\nvlc/stable 3.0.22-1 amd64 [upgradable from: 3.0.21-1]\nlithe-notes/now 0.6.0 all [upgradable from: 0.5.0]\n');
+    assert.deepEqual([...up], [['vlc', { version: '3.0.22-1', from: '3.0.21-1' }], ['lithe-notes', { version: '0.6.0', from: '0.5.0' }]]);
+    assert.deepEqual(parseFlatpak('io.freetubeapp.FreeTube\tFreeTube\tPrivate YouTube client\t0.23.0\nnot an id\tx\n', true), [{ id: 'io.freetubeapp.FreeTube', name: 'FreeTube', summary: 'Private YouTube client', version: '0.23.0' }]);
+    assert.deepEqual(parseFlatpak('org.signal.Signal\tSignal\t7.0\n', false), [{ id: 'org.signal.Signal', name: 'Signal', summary: '', version: '7.0' }]);
+    assert.equal(parseDownloadSize('Need to get 1,234 kB of archives.'), 1_234_000);
+    assert.equal(parseDownloadSize('Need to get 52.4 MB/60 MB of archives.'), 52_400_000);
+    assert.equal(parseDownloadSize('0 upgraded'), null);
+  });
+  it('merges AppStream folders, compressed or not, one entry per package', () => {
+    const d = dir('appstream');
+    const one = '<components><component type="desktop-application"><id>a.A</id><pkgname>a</pkgname><name>A</name></component></components>';
+    const two = '<components><component type="desktop-application"><id>a.A2</id><pkgname>a</pkgname><name>A again</name></component><component type="desktop-application"><id>b.B</id><pkgname>b</pkgname><name>B</name></component></components>';
+    writeFileSync(path.join(d, 'one.xml'), one);
+    writeFileSync(path.join(d, 'two.xml.gz'), gzipSync(two));
+    writeFileSync(path.join(d, 'broken.xml.gz'), 'not gzip');
+    const apps = readAppstream([d, path.join(d, 'missing')]);
+    assert.deepEqual(apps.map((a) => a.name).sort(), ['A', 'B']);
+  });
+  it('protects the desktop and what it runs on, whatever name or prefix', () => {
+    for (const pkg of ['lithe-shell', 'lithe-settings', 'lithe-store', 'lithe-files', 'lithe-terminal', 'lithe-iris', 'lithe-runtime', 'xorg', 'openbox', 'network-manager', 'pipewire', 'xserver-xorg-video-intel', 'linux-image-6.12.0-amd64', 'systemd-resolved', 'pipewire-pulse']) assert.equal(isProtectedPackage(pkg), true, pkg);
+    for (const pkg of ['lithe-notes', 'lithe-tasks', 'lithe-monitor', 'lithe-preview', 'vlc', 'gimp', 'org.gimp.GIMP']) assert.equal(isProtectedPackage(pkg), false, pkg);
+    for (const a of NATIVE_APPS.filter((n) => n.core)) assert.equal(isProtectedPackage(a.packageName), true, `${a.packageName} is core`);
+    assert.equal(nativeByPackage('lithe-notes')?.id, 'notes');
+    assert.deepEqual(NATIVE_APPS.filter((n) => !n.core && !n.planned).map((n) => n.id), ['notes', 'tasks', 'monitor', 'preview']);
+    assert.ok(NATIVE_APPS.filter((n) => n.planned).length >= 10, 'the rest of the suite is listed as coming');
+  });
+  it('accepts only names that can not be read as options or paths', () => {
+    for (const ok of ['vlc', 'lithe-notes', 'libreoffice-writer', 'g++', 'python3.12', 'libc6']) assert.equal(validPackageName(ok, 'apt'), true, ok);
+    for (const bad of ['', '-y', '--force-yes', 'a b', 'a;b', '../x', 'VLC', 'a'.repeat(200), '.hidden', 'a\nb']) assert.equal(validPackageName(bad, 'apt'), false, JSON.stringify(bad));
+    assert.equal(validPackageName('org.gimp.GIMP', 'flatpak'), true);
+    for (const bad of ['', '-x', 'a b', 'a/b', '../x']) assert.equal(validPackageName(bad, 'flatpak'), false, bad);
+  });
+  it('gives every native app its graph namespace and every namespace its intents', () => {
+    for (const a of NATIVE_APPS.filter((n) => n.graph)) assert.ok((GRAPH_APPS as readonly string[]).includes(a.graph!), a.id);
+    for (const app of GRAPH_APPS) assert.ok(APP_INTENTS[app].length > 0, app);
+    assert.deepEqual(settingsDefaults().iris.apps, DEFAULT_APP_ACCESS);
+    assert.equal(DEFAULT_APP_ACCESS.notes, 'ask', 'a newly installed app starts on Ask');
+    const patched = SETTINGS.merge(settingsDefaults(), { iris: { apps: { notes: 'allow', tasks: 'bogus', nope: 'allow' } } }) as ReturnType<typeof settingsDefaults>;
+    assert.equal(patched.iris.apps.notes, 'allow');
+    assert.equal(patched.iris.apps.tasks, 'ask', 'an invalid choice keeps the old one');
+    assert.equal((patched.iris.apps as Record<string, string>).nope, undefined);
   });
 });

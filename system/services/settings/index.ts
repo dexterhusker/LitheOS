@@ -20,9 +20,11 @@ export { settingsText };
 const FILE = path.join(CONFIG_DIR, 'settings.json');
 
 /** Apps pinned to the dock on first start (the ones that aren't installed are skipped). */
-const DEFAULT_PINS = ['lithe:files', 'firefox-esr.desktop', 'firefox.desktop', 'lithe:terminal', 'lithe:editor', 'lithe:settings'];
+const DEFAULT_PINS = ['lithe:files', 'firefox-esr.desktop', 'firefox.desktop', 'lithe:terminal', 'lithe:editor', 'lithe:notes', 'lithe:settings'];
 /** LitheOS's own apps, added once to docks set up before they existed (M3). */
 const NEW_IN_M3 = ['lithe:files', 'lithe:terminal', 'lithe:editor', 'lithe:settings'];
+/** Notes joins the dock once (an app that isn't installed is skipped). */
+const NEW_IN_SUITE = ['lithe:notes'];
 
 function systemLanguage(): Language {
   const lang = (process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || '').slice(0, 2);
@@ -52,6 +54,9 @@ function migrate(s: Settings, raw: Record<string, unknown>): Settings {
   const out = structuredClone(s);
   if (revision < 3) {
     for (const id of NEW_IN_M3) if (!out.dock.pinned.includes(id)) out.dock.pinned.push(id);
+  }
+  if (revision < 5) {
+    for (const id of NEW_IN_SUITE) if (!out.dock.pinned.includes(id)) out.dock.pinned.push(id);
   }
   if (revision < 4 && !raw.appearance) {
     out.appearance.pattern = 'none';

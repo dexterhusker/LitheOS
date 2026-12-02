@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 
 /**
@@ -65,4 +65,62 @@ export function resolveTarget(given: string, home: string, level: number): Resol
   if (OWN.some(inHome)) return { ok: false, reason: 'protected' };
   if (level > 0 && (!within(target, realHome) || target === realHome || SECRETS.some(inHome))) return { ok: false, reason: 'protected' };
   return { ok: true, path: target, exists: existsSync(target), sensitive: SENSITIVE.some(inHome) };
+}
+
+// ------------------------------------------------------------------ finding what was meant
+
+/** Extensions tried, in this order, when a name has none and no such file exists ("~/Success" → Success.txt). */
+export const COMMON_EXTENSIONS = ['.txt', '.md', '.pdf', '.csv', '.json', '.docx', '.doc', '.odt', '.rtf', '.png', '.jpg', '.jpeg'] as const;
+
+export type Located =
+  | { ok: true; path: string; via: 'exact' | 'extension' | 'name'; extension: string }
+  /** `candidates`: names in the same folder that look like what was meant (maybe none). */
+  | { ok: false; reason: 'missing' | 'ambiguous'; candidates: string[] };
+
+const MAX_CANDIDATES = 8;
+
+/**
+ * Where a file that may not exist under exactly that name really is: the name with one of the
+ * common extensions, or the same name in other letter case, or the one file whose name starts
+ * with it. Several possible files are never guessed between: they are listed instead. Only the
+ * folder the path names is looked into.
+ */
+export function locateExisting(wanted: string): Located {
+  if (existsSync(wanted)) return { ok: true, path: wanted, via: 'exact', extension: '' };
+  const dir = path.dirname(wanted);
+  const base = path.basename(wanted);
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return { ok: false, reason: 'missing', candidates: [] };
+  }
+  const lower = base.toLowerCase();
+  const found = (tier: string[], via: 'extension' | 'name'): Located | null => {
+    if (tier.length === 1) return { ok: true, path: path.join(dir, tier[0]!), via, extension: via === 'extension' ? path.extname(tier[0]!) : '' };
+    if (tier.length > 1) return { ok: false, reason: 'ambiguous', candidates: tier.slice(0, MAX_CANDIDATES) };
+    return null;
+  };
+  // 1. the name plus a common extension (exact case first)
+  const withExt = COMMON_EXTENSIONS.flatMap((ext) => names.filter((n) => n === base + ext));
+  const byExt = found(withExt, 'extension');
+  if (byExt) return byExt;
+  // 2. the same name in other letter case, with or without an extension
+  const sameName = names.filter((n) => n.toLowerCase() === lower || COMMON_EXTENSIONS.some((e) => n.toLowerCase() === lower + e));
+  const byCase = found(sameName, 'name');
+  if (byCase) return byCase;
+  // 3. a name that starts with it (only when that is one file)
+  const starts = names.filter((n) => !n.startsWith('.') && n.toLowerCase().startsWith(lower) && lower.length >= 3);
+  const byPrefix = found(starts, 'name');
+  if (byPrefix) return byPrefix;
+  // nothing: say what is nearby
+  const near = names.filter((n) => !n.startsWith('.') && lower.length >= 2 && n.toLowerCase().includes(lower)).slice(0, MAX_CANDIDATES);
+  return { ok: false, reason: 'missing', candidates: near };
+}
+
+/** The entries of a folder as lines ("Documents/", "notes.txt"), folders first. */
+export function listFolder(dir: string, max = 200): { lines: string[]; total: number } {
+  const entries = readdirSync(dir, { withFileTypes: true }).filter((e) => !e.name.startsWith('.'));
+  entries.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
+  return { lines: entries.slice(0, max).map((e) => (e.isDirectory() ? `${e.name}/` : e.name)), total: entries.length };
 }

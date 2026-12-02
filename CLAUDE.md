@@ -55,6 +55,11 @@ Scripts (all in `scripts/`):
   lists every test.
 - `test-security.sh` — runs the real `lithe-security` in test mode (no root) for every level and
   checks its files and commands. Run it after any change to that helper.
+- `test-store.sh` — the App Store's root side, in WSL: `build-debs.sh` makes the `.deb` files and the
+  offline repository (apt reads it with private folders), the packages' contents, `lithe-pkg-helper` with
+  stand-in `apt-get`/`flatpak` (every protected package refused, names, purge, progress), `lithe-admin
+  store`, and that `shared/store.ts` and the helper protect the same packages. Run it after any change to
+  those files. The Store's service code and the Iris tools are in `test-iris.sh`.
 - `build-iso.sh` — builds `out/LitheOS.iso`. Only needed when packages, the session script, or
   files baked into the ISO change. Prefer dev mode; say explicitly when a rebuild is required.
 
@@ -319,6 +324,32 @@ Scripts (all in `scripts/`):
   register every core/chat for an `after()` hook.
 - The audit line's hash covers `source` and `policy` only when present, so old lines verify.
 
+**App suite** (Notes, Tasks, Monitor, Preview, App Store, Personal Graph; status in `docs/MILESTONES.md`)
+- Every app is a page + a service: `apps/<id>/`, `system/services/<id>/` (Notes: `notes`, Tasks: `tasks`,
+  Monitor: `activity`, Preview: `preview`, Store: `store`), started by `services/suite`, which also keeps
+  "installed" (`store/native.ts`) and "active" (graph namespace + intents + Iris permission row) together.
+  An app's IPC answers only its own windows (`fromApp(e, 'notes')`). Pure parts (parsers, `db.ts`, `store.ts`
+  of tasks, `kinds.ts`, `procfs.ts`) import no Electron, so `test-iris.sh` drives them: keep it that way.
+- Optional apps are registered only when installed (`optional: true` in `system/apps/index.ts`;
+  `syncLitheApp` after a change). A new optional app = its def, icon, page (vite + pages.ts), a `NATIVE_APPS`
+  row, packaging metadata in `distro/packaging/apps/<id>/`, the id in `scripts/build-debs.sh` and the hook's
+  `dpkg -i` line. Without `/usr/lib/lithe/apps/.managed` every built app is on (development, old installs).
+- The Personal Graph is `node:sqlite` (Electron's Node has it with FTS5): never string-build SQL, never pass
+  typed text to `MATCH` (`ftsQuery`). A new entity kind goes in `shared/graph.ts` with its owner app.
+- Anything an app lets Iris do is an intent (`graph/intents.ts`) reached only through `ToolRunner` (`app.intent`):
+  never a second path. `app_read`/`app_write`/`app_install` are decided in `policy.ts` (not in lithe-security).
+  `settings.iris.apps` only narrows. A denied tool must learn nothing about the file system (no candidate lists).
+- File tools: moving is `file_delete` for the policy, never overwrites, and goes through `locateExisting` for
+  the source. Work on files/apps is routed to `reliableTools` tiers (`wantsTools` in `shared/irisWork.ts`).
+- Store: all root work is `lithe-admin store …` → `lithe-pkg-helper` (its protected list must equal
+  `shared/store.ts`; `test-store.sh` checks). The helper never touches a home folder; "delete data" is done by
+  LitheOS as the user. Never offer an install/remove path that skips the helper. `lithe-remote.sources` stays
+  disabled until the mirror and key exist.
+- Dev on Windows: `LITHE_OPEN_APP=<id> LITHE_OPEN_ARGS="path|path"`; `LITHE_NOTES_DIR`, `LITHE_GRAPH_DB`,
+  `LITHE_TASKS_FILE` point the data elsewhere; fake mode keeps "installed" in `~/.config/lithe/store-sim.json`.
+- Shell/Bash tools in this environment can drop backslashes in heredocs and inline code: write scripts with
+  the editor tools, and regexes with `String.raw`.
+
 **Lessons from VM testing**
 - windowGuard: a "drag" is an *app* window whose position changes with a button held. X also
   reports restacked windows and our popups; and several frames are watched at once (the snap
@@ -412,5 +443,9 @@ editions = `systemPackages` + `recommendedApps` ("Install empty" skips only the 
 package never goes in the apps list); `/etc/resolv.conf` is always NetworkManager's link, never an
 empty file; Firefox/GParted/xterm are not in the base ISO; the plan-file key whitelist in
 `lithe-install` must list every new key.
+**App suite batch 1 (pending Dexter's VM check; needs an ISO rebuild or `deploy-live.sh`):** Personal Graph,
+App Intents, onscreen awareness, per-app Iris permissions, file tools with name lookup, Spotlight routing, App
+Store (+ `lithe-pkg-helper`), Notes, Tasks, Monitor, Preview. Tested with fakes, stand-in apt/flatpak and the
+built `.deb` files; no real package, `nvidia-smi`, catalogue or model has run. Checklist in `docs/MILESTONES.md`.
 **Pass 2, still open:** system-wide microphone and location switches. Details in
 `docs/MILESTONES.md`.

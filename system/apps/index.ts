@@ -1,6 +1,7 @@
 import { translate, type TranslationKey } from '../../shared/i18n';
 import type { PageName } from '../pages';
-import { registerInternalApp, setTerminalRunner } from '../services/apps';
+import { registerInternalApp, setInternalApp, setTerminalRunner } from '../services/apps';
+import { isNativeInstalled } from '../services/store/native';
 import { runInNextSession } from '../services/pty';
 import { isInstalledSystem } from '../services/installer';
 import { findExecutable } from '../env';
@@ -24,6 +25,8 @@ interface Def {
   /** Paths go to the newest window as new tabs instead of a new window (Text Editor). */
   tabs?: boolean;
   mimeTypes: string[];
+  /** Installed and removed by the Store (the package puts a marker on the system). */
+  optional?: boolean;
 }
 
 const TEXT_TYPES = [
@@ -40,11 +43,17 @@ const APPS: Record<string, Def> = {
   installer: { nameKey: 'app.installer', page: 'installer', size: [1120, 760], min: [920, 640], single: true, mimeTypes: [] },
   // opened with a view's name: 'chat', 'models', 'permissions'
   iris: { nameKey: 'app.iris', page: 'iris', size: [1040, 700], min: [720, 480], single: true, mimeTypes: [] },
+  store: { nameKey: 'app.store', page: 'store', size: [980, 660], min: [680, 460], single: true, mimeTypes: [] },
+  // the optional suite: each is a package (lithe-notes...) the Store installs and removes
+  notes: { nameKey: 'app.notes', page: 'notes', size: [900, 620], min: [560, 380], single: true, mimeTypes: ['text/markdown'], optional: true },
+  tasks: { nameKey: 'app.tasks', page: 'tasks', size: [860, 620], min: [560, 400], single: true, mimeTypes: [], optional: true },
+  monitor: { nameKey: 'app.monitor', page: 'monitor', size: [940, 640], min: [640, 420], single: true, mimeTypes: [], optional: true },
+  preview: { nameKey: 'app.preview', page: 'preview', size: [860, 640], min: [480, 360], tabs: true, mimeTypes: ['application/pdf', 'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml', 'image/bmp'], optional: true },
 };
 
 export function openLitheApp(id: string, args: string[] = [], newWindow = false): boolean {
   const def = APPS[id];
-  if (!def) return false;
+  if (!def || (def.optional && !isNativeInstalled(id))) return false;
   const existing = appWindows(id);
   const newest = existing[existing.length - 1];
   if (newest && (def.single || (!newWindow && (args.length === 0 || def.tabs)))) {
@@ -84,17 +93,33 @@ function runInTerminal(argv: string[], cwd: string): boolean {
   return true;
 }
 
+const internal = (id: string, def: Def) => ({
+  id,
+  nameKey: def.nameKey,
+  icon: APP_ICONS[id] ?? null,
+  mimeTypes: def.mimeTypes,
+  group: (id === 'settings' || id === 'terminal' || id === 'installer' || id === 'store' || id === 'monitor' ? 'system' : 'home') as 'system' | 'home',
+  open: (args: string[], newWindow?: boolean) => openLitheApp(id, args, newWindow),
+});
+
 export function registerLitheApps(): void {
   setTerminalRunner(runInTerminal);
   for (const [id, def] of Object.entries(APPS)) {
     if (id === 'installer' && isInstalledSystem()) continue; // already installed
-    registerInternalApp({
-      id,
-      nameKey: def.nameKey,
-      icon: APP_ICONS[id] ?? null,
-      mimeTypes: def.mimeTypes,
-      group: id === 'settings' || id === 'terminal' || id === 'installer' ? 'system' : 'home',
-      open: (args, newWindow) => openLitheApp(id, args, newWindow),
-    });
+    if (def.optional && !isNativeInstalled(id)) continue; // not installed: the Store can add it
+    registerInternalApp(internal(id, def));
   }
+}
+
+/** The ids of the optional apps (the ones the Store installs). */
+export const optionalApps = (): string[] => Object.entries(APPS).filter(([, d]) => d.optional).map(([id]) => id);
+
+/** Installed or removed while running: the launcher, Spotlight and Iris follow at once. */
+export function syncLitheApp(id: string): void {
+  const def = APPS[id];
+  if (!def?.optional) return;
+  const on = isNativeInstalled(id);
+  setInternalApp(on ? internal(id, def) : id, on);
+  // a window of an app that was just removed has nothing left to show
+  if (!on) for (const w of appWindows(id)) w.close();
 }

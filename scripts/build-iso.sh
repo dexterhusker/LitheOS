@@ -14,10 +14,10 @@ WORK="$HOME/lithe-iso"
 OUT=/mnt/f/LitheOS/out
 
 need=()
-for bin in lb debootstrap rsync; do command -v "$bin" >/dev/null || need+=("$bin"); done
+for bin in lb debootstrap rsync dpkg-deb apt-ftparchive; do command -v "$bin" >/dev/null || need+=("$bin"); done
 if ((${#need[@]})); then
   echo "==> Installing build tools: ${need[*]}"
-  sudo apt install -y live-build debootstrap rsync
+  sudo apt install -y live-build debootstrap rsync dpkg apt-utils
 fi
 
 echo "==> Syncing $SRC -> $DEV"
@@ -47,6 +47,12 @@ cp package.json "$INC/opt/litheos/app/"
 cp -a dist dist-system "$INC/opt/litheos/app/"
 rm -f "$INC"/opt/litheos/app/dist-system/*.map
 cp -a node_modules/electron/dist "$INC/opt/litheos/electron"
+
+# The optional apps (Notes, Tasks, Monitor, Preview) as .deb files: the offline repository the
+# App Store installs from. Needs dpkg-deb and apt-ftparchive (apt-utils); fails loudly without.
+echo "==> The optional apps as .deb files (offline repository)"
+mkdir -p "$INC/usr/share/lithe/repo"
+bash scripts/build-debs.sh "$INC/usr/share/lithe/repo"
 
 # openbox + picom settings -> /etc/lithe
 mkdir -p "$INC/etc/lithe/openbox"

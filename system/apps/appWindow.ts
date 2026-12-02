@@ -208,6 +208,12 @@ export function createAppWindow(o: AppWindowOptions): BrowserWindow {
 }
 
 const windowApp = new Map<number, string>();
+
+/** The id ('notes') of the LitheOS app a page belongs to; null for any other page. */
+export function appIdOfContents(wc: WebContents): string | null {
+  const win = BrowserWindow.fromWebContents(wc);
+  return (win && windowApp.get(win.id)) ?? null;
+}
 /** Windows hidden by "keep it running". */
 const keptHidden = new Set<number>();
 /** Apps being quit (their windows really close). */

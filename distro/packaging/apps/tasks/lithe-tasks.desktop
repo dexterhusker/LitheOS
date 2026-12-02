@@ -1,0 +1,16 @@
+[Desktop Entry]
+# Stands in for the LitheOS app (the Store's package puts it on the system); LitheOS lists the app itself
+# (system/apps/index.ts), so this entry stays hidden. It is here for xdg-open and default-app choices.
+Type=Application
+Name=Tasks
+Name[es]=Tareas
+Name[ca]=Tasques
+Comment=Lists and reminders with Today, Scheduled and Flagged views
+Comment[es]=Listas y recordatorios con vistas Hoy, Programadas y Marcadas
+Comment[ca]=Llistes i recordatoris amb vistes Avui, Programades i Marcades
+Icon=lithe-tasks
+Exec=lithe-ctl app tasks
+NoDisplay=true
+X-Lithe-App=tasks
+Categories=Office;ProjectManagement;Utility;
+Keywords=tasks;todo;reminders;checklist;

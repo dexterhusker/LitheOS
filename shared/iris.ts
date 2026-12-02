@@ -4,6 +4,9 @@
  * a computer, and the types of the `window.lithe.iris` contract. No Node or DOM here.
  */
 
+import type { GraphApp, IntentVerb } from './graph';
+import type { PackageSource } from './store';
+
 // ------------------------------------------------------------------ the local endpoint
 
 export const IRIS_PORT = 11434;
@@ -37,6 +40,11 @@ export interface IrisTierInfo {
   /** The hardware floor, in the GB written on the box: enough of either is enough. */
   minVram: number | null;
   minRam: number;
+  /**
+   * Calls tools (move a file, open an app...) dependably. Iris Spark is too small for that: it
+   * answers questions and runs Iris Pulse's commands, but file work goes to a larger tier.
+   */
+  reliableTools: boolean;
 }
 
 const hf = (repo: string, revision: string, file: string) => `https://huggingface.co/${repo}/resolve/${revision}/${file}`;
@@ -54,6 +62,7 @@ export const IRIS_TIERS: IrisTierInfo[] = [
     sha256: '6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e',
     minVram: null,
     minRam: 8,
+    reliableTools: false,
   },
   {
     id: 'iris-5b',
@@ -66,6 +75,7 @@ export const IRIS_TIERS: IrisTierInfo[] = [
     sha256: 'd98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785',
     minVram: 6,
     minRam: 12,
+    reliableTools: true,
   },
   {
     id: 'iris-13b',
@@ -78,6 +88,7 @@ export const IRIS_TIERS: IrisTierInfo[] = [
     sha256: '500a8806e85ee9c83f3ae08420295592451379b4f8cf2d0f41c15dffeb6b81f0',
     minVram: 10,
     minRam: 16,
+    reliableTools: true,
   },
   {
     id: 'iris-27b',
@@ -90,6 +101,7 @@ export const IRIS_TIERS: IrisTierInfo[] = [
     sha256: 'efd971561896866f0e910cce52761ca77b1b138090c7f15fe284676d57d1f689',
     minVram: 20,
     minRam: 32,
+    reliableTools: true,
   },
 ];
 
@@ -317,7 +329,11 @@ export type IrisCategory =
   | 'file_read'
   | 'file_write'
   | 'file_delete'
-  | 'shell_exec';
+  | 'shell_exec'
+  /** Reading or writing an app's records (Notes, Tasks...), and installing or removing software: decided by the level and the app's own Allow / Ask / Block. */
+  | 'app_read'
+  | 'app_write'
+  | 'app_install';
 
 /** Settings → Iris AI → what Iris may do. The security level caps each of them. */
 export const IRIS_CAPABILITIES = ['settings', 'readFiles', 'writeFiles', 'terminal'] as const;
@@ -364,6 +380,16 @@ export type IrisToolCall =
   | { tool: 'file.read'; path: string }
   | { tool: 'file.write'; path: string; content: string }
   | { tool: 'file.delete'; path: string }
+  | { tool: 'file.list'; path: string }
+  /** Moves or renames; never overwrites. */
+  | { tool: 'file.move'; from: string; to: string }
+  /** An app's open / search / create / summarize (shared/graph.ts). */
+  | { tool: 'app.intent'; app: GraphApp; verb: IntentVerb; target?: string; content?: string; options?: Record<string, string> }
+  /** What the window the user was working in shows. */
+  | { tool: 'screen.context' }
+  | { tool: 'store.search'; query: string }
+  | { tool: 'store.install'; packageName: string; source: PackageSource; name?: string }
+  | { tool: 'store.remove'; packageName: string; source: PackageSource; purgeData: boolean; name?: string }
   | { tool: 'shell.exec'; command: string }
   | { tool: 'service.restart'; service: IrisService }
   | { tool: 'desktop.set'; setting: IrisDesktopSetting; value: string }
@@ -372,7 +398,7 @@ export type IrisToolCall =
 /** Who asked: Iris Pulse, or an LLM tier. */
 export type IrisEngine = 'iris-pulse' | IrisTierId;
 
-export type IrisDenyReason = 'disabled' | 'level' | 'custom' | 'capability' | 'protected' | 'invalid' | 'locked';
+export type IrisDenyReason = 'disabled' | 'level' | 'custom' | 'capability' | 'protected' | 'invalid' | 'locked' | 'app' | 'noapp' | 'missing' | 'ambiguous' | 'exists';
 
 export interface IrisToolResult {
   status: 'done' | 'denied' | 'cancelled' | 'failed' | 'disabled';

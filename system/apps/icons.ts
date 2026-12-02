@@ -41,6 +41,37 @@ export const APP_ICONS: Record<string, string> = {
     `<path d="M58 28c4 22 12 30 34 34-22 4-30 12-34 34-4-22-12-30-34-34 22-4 30-12 34-34z" fill="#f4f5f7"/>` +
       `<path d="M94 22c2 10 6 14 16 16-10 2-14 6-16 16-2-10-6-14-16-16 10-2 14-6 16-16z" fill="#8fb4ff"/>`
   ),
+  // Notes: a yellow pad with ruled lines
+  notes: tile(
+    gradient('#ffe27a', '#f7b824'),
+    `<rect x="28" y="26" width="72" height="76" rx="10" fill="#fffdf2"/><rect x="28" y="26" width="72" height="16" rx="8" fill="#f2a516"/>` +
+      `<g fill="#d9c88a"><rect x="38" y="54" width="52" height="5" rx="2.5"/><rect x="38" y="68" width="52" height="5" rx="2.5"/><rect x="38" y="82" width="32" height="5" rx="2.5"/></g>`
+  ),
+  // Tasks: a white card with a green tick in a circle
+  tasks: tile(
+    gradient('#ffffff', '#e6e8ee'),
+    `<circle cx="64" cy="64" r="34" fill="#34c759"/>` +
+      `<path d="M48 65l11 11 21-23" fill="none" stroke="#ffffff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>`
+  ),
+  // Monitor: a dark screen with a rising line graph
+  monitor: tile(
+    gradient('#3b3f4a', '#17181d'),
+    `<rect x="24" y="30" width="80" height="68" rx="9" fill="#0d0e11" stroke="#5d6270" stroke-width="3"/>` +
+      `<path d="M32 86l16-20 14 10 16-28 14 14" fill="none" stroke="#5ef08c" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>`
+  ),
+  // Preview: a picture with a mountain and sun
+  preview: tile(
+    gradient('#8ad4ff', '#3d8ef0'),
+    `<rect x="26" y="32" width="76" height="64" rx="9" fill="#ffffff"/><circle cx="80" cy="52" r="8" fill="#ffc83d"/>` +
+      `<path d="M30 92l22-26 16 18 10-10 18 18z" fill="#4bb38a"/>`
+  ),
+  // App Store: a bag on a blue tile
+  store: tile(
+    gradient('#4fc3ff', '#2b6cf3'),
+    `<path d="M34 50h60l-5 46a8 8 0 0 1-8 7H47a8 8 0 0 1-8-7z" fill="#ffffff"/>` +
+      `<path d="M50 56v-8a14 14 0 0 1 28 0v8" fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round"/>` +
+      `<path d="M54 72l10 10 12-14" fill="none" stroke="#2b6cf3" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>`
+  ),
   // a disk with an arrow going into it
   installer: tile(
     gradient('#4f8cff', '#2350d6'),

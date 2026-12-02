@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The AppStream metadata the App Store shows (docs/litheos_app_store_architecture_specification.md §3A). -->
+<component type="desktop-application">
+  <id>org.litheos.preview</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-LitheOS</project_license>
+  <name>Preview</name>
+  <name xml:lang="es">Vista previa</name>
+  <name xml:lang="ca">Vista prèvia</name>
+  <summary>An instant file viewer and light PDF reader</summary>
+  <summary xml:lang="es">Un visor instantáneo de archivos y lector de PDF ligero</summary>
+  <summary xml:lang="ca">Un visor instantani de fitxers i lector de PDF lleuger</summary>
+  <description>
+    <p>Preview shows a file the moment you press the space bar on it in Files: images, PDF, text, Markdown, audio and video. It is also a light PDF reader where you can highlight and add notes; the annotations are kept beside the document, never inside it.</p>
+    <p xml:lang="es">Vista previa muestra un archivo en cuanto pulsas la barra espaciadora sobre él en Archivos: imágenes, PDF, texto, Markdown, audio y vídeo. También es un lector de PDF ligero donde puedes resaltar y añadir notas; las anotaciones se guardan junto al documento, nunca dentro.</p>
+    <p xml:lang="ca">Vista prèvia mostra un fitxer així que prems la barra espaiadora sobre seu a Fitxers: imatges, PDF, text, Markdown, àudio i vídeo. També és un lector de PDF lleuger on pots ressaltar i afegir notes; les anotacions es desen al costat del document, mai dins.</p>
+  </description>
+  <launchable type="desktop-id">lithe-preview.desktop</launchable>
+  <provides><id>lithe-preview.desktop</id></provides>
+  <pkgname>lithe-preview</pkgname>
+  <categories>
+    <category>Graphics</category>
+    <category>Viewer</category>
+    <category>Office</category>
+  </categories>
+  <keywords>
+    <keyword>preview</keyword>
+    <keyword>quick look</keyword>
+    <keyword>pdf</keyword>
+    <keyword>viewer</keyword>
+    <keyword>image</keyword>
+  </keywords>
+  <content_rating type="oars-1.1"/>
+  <developer id="org.litheos"><name>LitheOS</name></developer>
+</component>

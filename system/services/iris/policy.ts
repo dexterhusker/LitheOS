@@ -198,7 +198,18 @@ export function capabilityOf(c: IrisCategory): IrisCapability | null {
 
 export type Decision = { decision: 'allow' | 'confirm' } | { decision: 'deny'; reason: 'disabled' | 'level' | 'custom' | 'capability' };
 
-const levelAllows = (p: IrisPolicy, c: IrisCategory) => p.allowedToolCategories.includes('*') || p.allowedToolCategories.includes(c);
+/**
+ * What the apps' records and software installs are held to. lithe-security's table has no
+ * rows for these (the root helper stays as it is), so the level decides here: allowed up to
+ * Standard (2), where changes are asked about; from level 3 on, none. A file naming one of
+ * them directly is honoured too. With the user's own permissions the per-app Allow / Ask /
+ * Block (settings.iris.apps) is what decides, whatever the level's number.
+ */
+const APP_CATEGORIES: IrisCategory[] = ['app_read', 'app_write', 'app_install'];
+export const isAppCategory = (c: IrisCategory): boolean => APP_CATEGORIES.includes(c);
+
+const levelAllows = (p: IrisPolicy, c: IrisCategory) =>
+  p.allowedToolCategories.includes('*') || p.allowedToolCategories.includes(c) || (isAppCategory(c) && (p.origin === 'custom-policy' || p.securityLevel <= 2));
 
 /**
  * Whether a tool of category `c` may run. `destructive`: it overwrites something or touches a
@@ -215,7 +226,12 @@ export function evaluate(c: IrisCategory, p: IrisPolicy, perms: Record<IrisCapab
   if (!levelAllows(p, c)) return { decision: 'deny', reason: own ? 'custom' : 'level' };
   const cap = own ? null : capabilityOf(c);
   if (cap && !perms[cap]) return { decision: 'deny', reason: 'capability' };
-  const ask = p.requireUserConfirmation.includes(c) || (!own && p.securityLevel > 0 && (destructive || c === 'shell_exec'));
+  const ask =
+    p.requireUserConfirmation.includes(c) ||
+    (!own && p.securityLevel > 0 && (destructive || c === 'shell_exec')) ||
+    // changing an app's records, or installing software, is asked about from Standard on
+    (!own && p.securityLevel >= 2 && (c === 'app_write' || c === 'app_install')) ||
+    (!own && p.securityLevel === 1 && c === 'app_install');
   return { decision: ask ? 'confirm' : 'allow' };
 }
 

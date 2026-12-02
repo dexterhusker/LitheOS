@@ -1,0 +1,6 @@
+# LitheOS's own optional apps (Notes, Tasks, Monitor, Preview...), as .deb files on this
+# computer: the App Store installs and removes them with no internet connection.
+Types: deb
+URIs: file:/usr/share/lithe/repo
+Suites: ./
+Trusted: yes

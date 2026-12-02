@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useEscapeToClose, useTopic } from '@shared/app/hooks';
 import { t, type TranslationKey } from '@shared/i18n';
+import { wantsTools } from '@shared/irisWork';
 import { irisTierInfo, type IrisQuickState, type IrisRouteResult, type IrisState, type SpotlightRequest } from '@shared/iris';
 import type { AppInfo } from '@shared/ipc';
 import { matchScore } from '@shared/search';
@@ -97,6 +98,9 @@ export function Spotlight() {
   const results: Result[] = [];
   if (q) {
     if (matched) results.push({ kind: 'pulse', route: matched });
+    // "move ~/Success to Documents": work on files, notes or apps goes to Iris first (it carries it out), not to an app that happens to match
+    const work = !matched && wantsTools(q) && !!state?.policy.enabled;
+    if (work) results.push({ kind: 'ask' });
     const launched = matched?.call?.tool === 'app.launch' ? matched.call.appId : null;
     const found = apps
       .map((app) => ({ app, score: matchScore(q, app.name, [app.genericName, ...app.keywords]) }))
@@ -104,7 +108,7 @@ export function Spotlight() {
       .sort((a, b) => b.score - a.score || a.app.name.localeCompare(b.app.name))
       .slice(0, 5);
     for (const { app } of found) results.push({ kind: 'app', app });
-    if (state?.policy.enabled) results.push({ kind: 'ask' });
+    if (state?.policy.enabled && !work) results.push({ kind: 'ask' });
   }
 
   const ask = (text: string) => {
@@ -230,7 +234,7 @@ export function Spotlight() {
 
       {conversation && state && !q && (
         <div className="border-t border-line">
-          <Conversation conversation={conversation} state={state} className="max-h-[380px]" />
+          <Conversation conversation={conversation} state={state} className="max-h-[380px]" compact />
           <div className="flex items-center gap-2 border-t border-line px-3 py-2">
             <span className="flex-1" />
             {quick.busy && <Button onClick={() => void lithe.iris.quick.stop()}>{t('iris.chat.stop')}</Button>}

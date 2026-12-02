@@ -34,7 +34,21 @@ import type {
   IrisToolResult,
 } from './iris';
 
+import type {
+  ActivitySnapshot,
+  ContextReport,
+  GraphApp,
+  GraphHit,
+  IntentRequest,
+  NoteMeta,
+  PdfAnnotation,
+  PreviewFile,
+  TaskItem,
+} from './graph';
+import type { PackageSource, StoreAppEntry, StoreFilters, StoreResult, StoreState } from './store';
+
 export type { Language };
+export type { StoreAppEntry, StoreProgressEvent, PackageSource, StoreState } from './store';
 
 /** A live value owned by system/. */
 export interface Topic<T> {
@@ -1266,6 +1280,62 @@ export interface LitheAPI {
     read: (path: string) => Promise<OpenedFile | { error: 'missing' | 'binary' | 'too-big' | 'denied' }>;
     save: (path: string, text: string) => Promise<boolean>;
     saveAs: (text: string, suggestedName: string) => Promise<{ path: string; name: string } | null>;
+  };
+
+  /** The Personal Graph and what Iris can ask the apps (docs/litheos_app_suite_personal_graph_architecture.md). */
+  graph: {
+    /** The native apps that are installed: each has a namespace and a row in IrisAI → Permissions. */
+    apps: Topic<GraphApp[]>;
+    /** An app page searches its own records. */
+    search: (text: string, limit?: number) => Promise<GraphHit[]>;
+    /** An app window says what it shows (the open file, the selected text). */
+    report: (report: ContextReport) => void;
+    /** An app intent (open, search, create, summarize), run like any Iris action: checked against the level and the app's Allow / Ask / Block, asked about if needed, written to the log. */
+    intent: (req: IntentRequest) => Promise<IrisToolResult>;
+  };
+
+  notes: Topic<NoteMeta[]> & {
+    dir: () => Promise<string>;
+    read: (path: string) => Promise<string | null>;
+    write: (path: string, text: string) => Promise<boolean>;
+    create: (title?: string, text?: string) => Promise<string | null>;
+    rename: (path: string, title: string) => Promise<string | null>;
+    remove: (path: string) => Promise<boolean>;
+    /** Checklist lines become tasks; the number added (-1: failed). */
+    toTasks: (path: string) => Promise<number>;
+  };
+
+  tasks: Topic<TaskItem[]> & {
+    add: (title: string, options?: { notes?: string; due?: string | null; flagged?: boolean }) => Promise<TaskItem | null>;
+    update: (id: string, patch: { title?: string; notes?: string; due?: string | null; flagged?: boolean; done?: boolean }) => Promise<TaskItem | null>;
+    remove: (id: string) => Promise<boolean>;
+    clearDone: () => Promise<number>;
+  };
+
+  activity: Topic<ActivitySnapshot> & {
+    snapshot: () => Promise<ActivitySnapshot>;
+    /** Keep sampling while the window shows the numbers. */
+    hold: (on: boolean) => void;
+    end: (pid: number, force: boolean) => Promise<boolean>;
+  };
+
+  preview: {
+    describe: (path: string) => Promise<PreviewFile | null>;
+    bytes: (path: string) => Promise<Uint8Array | null>;
+    /** The text of what is being looked at, so Iris can find it later. */
+    index: (path: string, text: string) => Promise<boolean>;
+    annotations: (path: string) => Promise<PdfAnnotation[]>;
+    saveAnnotations: (path: string, list: PdfAnnotation[]) => Promise<boolean>;
+  };
+
+  store: Topic<StoreState> & {
+    list: (refresh?: boolean) => Promise<StoreAppEntry[]>;
+    search: (query: string, filters?: StoreFilters) => Promise<StoreAppEntry[]>;
+    install: (packageName: string, source: PackageSource) => Promise<StoreResult>;
+    remove: (packageName: string, source: PackageSource, purgeData: boolean) => Promise<StoreResult>;
+    updateAll: () => Promise<StoreResult>;
+    installBundle: (edition: Edition) => Promise<StoreResult>;
+    dismiss: (jobId: string) => Promise<boolean>;
   };
 
   lock: Topic<LockState> & {

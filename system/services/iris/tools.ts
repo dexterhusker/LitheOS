@@ -1,5 +1,8 @@
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { intentClass, type AppAccessMap, type GraphApp, type IntentRequest, type IntentResult } from '../../../shared/graph';
+import { isProtectedPackage, validPackageName, isPackageSource, type PackageSource } from '../../../shared/store';
+import { validIntent } from '../graph/intents';
 import {
   IRIS_ACCENT_NAMES,
   IRIS_DESKTOP_SETTINGS,
@@ -27,7 +30,7 @@ import {
 } from '../../../shared/iris';
 import { translate, type Language, type TranslationKey } from '../../../shared/i18n';
 import type { AdminResult } from '../../../shared/ipc';
-import { resolveTarget, type Resolved } from './files';
+import { listFolder, locateExisting, resolveTarget, type Resolved } from './files';
 import { confinement, evaluate } from './policy';
 import { convert, evaluateExpression, unitSymbol } from './pulse/math';
 
@@ -93,6 +96,26 @@ export type Assessment =
   /** ask: the policy wants a yes; granted: one was already given for the session. */
   | { ok: true; ask: boolean; granted: boolean; file: string | null };
 
+/** What the Store offers Iris (system/services/store; tests bring their own). */
+export interface StoreBridge {
+  /** Matching apps as readable lines. */
+  search(query: string): Promise<string>;
+  /** What an install or removal would touch, for the approval question; null: unknown package. */
+  info(packageName: string, source: PackageSource): { name: string; source: string; sizeBytes?: number; installed: boolean } | null;
+  install(packageName: string, source: PackageSource): Promise<{ ok: boolean; message: string }>;
+  remove(packageName: string, source: PackageSource, purgeData: boolean): Promise<{ ok: boolean; message: string }>;
+}
+
+/** Everything about the apps' side of Iris (the Personal Graph, the Store, what is on screen). */
+export interface AppsBridge {
+  /** The apps that are installed, and the user's Allow / Ask / Block for each. */
+  state(): { access: AppAccessMap; active: GraphApp[] };
+  intent(req: IntentRequest): Promise<IntentResult>;
+  /** The window the user was working in. `app`: its graph namespace, if it has one. */
+  screen(): { app: GraphApp | null; text: string };
+  store: StoreBridge;
+}
+
 /** Tools that only read and compute: they may run to show a result as it is typed. */
 const READ_ONLY = new Set<IrisToolCall['tool']>(['math', 'convert', 'telemetry', 'security.status', 'desktop.get']);
 
@@ -106,6 +129,8 @@ export interface ToolContext {
   locked: () => boolean;
   confirm: (req: ConfirmRequest) => Promise<'once' | 'session' | 'deny'>;
   audit: (entry: Omit<IrisAuditEntry, 'time'>) => void;
+  /** Absent (tests, Windows without the apps): the app tools say no app is available. */
+  apps?: AppsBridge;
 }
 
 const MAX_TEXT = 256 * 1024;
@@ -148,7 +173,26 @@ export function validCall(raw: unknown): IrisToolCall | null {
         : null;
     case 'file.read':
     case 'file.delete':
+    case 'file.list':
       return str(c.path, 4096) ? { tool: c.tool, path: c.path } : null;
+    case 'file.move':
+      return str(c.from, 4096) && str(c.to, 4096) ? { tool: 'file.move', from: c.from, to: c.to } : null;
+    case 'app.intent': {
+      const req = validIntent(c);
+      return req ? { tool: 'app.intent', ...req } : null;
+    }
+    case 'screen.context':
+      return { tool: 'screen.context' };
+    case 'store.search':
+      return str(c.query, 200) ? { tool: 'store.search', query: c.query } : null;
+    case 'store.install':
+    case 'store.remove': {
+      if (!isPackageSource(c.source) || !str(c.packageName, 200) || !validPackageName(c.packageName, c.source)) return null;
+      const name = str(c.name, 100) ? { name: c.name } : {};
+      return c.tool === 'store.install'
+        ? { tool: 'store.install', packageName: c.packageName, source: c.source, ...name }
+        : { tool: 'store.remove', packageName: c.packageName, source: c.source, purgeData: c.purgeData === true, ...name };
+    }
     case 'file.write':
       return str(c.path, 4096) && typeof c.content === 'string' && c.content.length <= MAX_TEXT ? { tool: 'file.write', path: c.path, content: c.content } : null;
     case 'shell.exec':
@@ -183,11 +227,25 @@ export function categoryOf(c: IrisToolCall): IrisCategory {
     case 'settings.open':
       return 'app_launch';
     case 'file.read':
+    case 'file.list':
       return 'file_read';
     case 'file.write':
       return 'file_write';
     case 'file.delete':
+    case 'file.move':
+      // a move takes a file from where it was, like deleting it: at Standard (2) the policy table lets Iris
+      // delete (with a question) but not write, and moving and renaming have to work there
       return 'file_delete';
+    case 'app.intent': {
+      const cls = intentClass(c.verb);
+      return cls === 'read' ? 'app_read' : cls === 'write' ? 'app_write' : 'app_launch';
+    }
+    case 'screen.context':
+    case 'store.search':
+      return 'app_read';
+    case 'store.install':
+    case 'store.remove':
+      return 'app_install';
     case 'shell.exec':
       return 'shell_exec';
     case 'service.restart':
@@ -221,7 +279,17 @@ export function targetOf(c: IrisToolCall): string {
     case 'file.read':
     case 'file.write':
     case 'file.delete':
+    case 'file.list':
       return c.path;
+    case 'file.move':
+      return `${c.from} → ${c.to}`;
+    case 'app.intent':
+      return `${c.app}.${c.verb}${c.target ? ` ${c.target.slice(0, 80)}` : ''}`;
+    case 'store.search':
+      return c.query;
+    case 'store.install':
+    case 'store.remove':
+      return `${c.source}:${c.packageName}${c.tool === 'store.remove' && c.purgeData ? ' (purge)' : ''}`;
     case 'shell.exec':
       return c.command;
     case 'service.restart':
@@ -245,7 +313,15 @@ function grantKey(c: IrisToolCall): string {
     case 'file.read':
     case 'file.write':
     case 'file.delete':
+    case 'file.list':
       return `${c.tool}:${c.path}`;
+    case 'file.move':
+      return `file.move:${c.from}>${c.to}`;
+    case 'app.intent':
+      return `intent:${c.app}.${c.verb}`;
+    case 'store.install':
+    case 'store.remove':
+      return `${c.tool}:${c.source}:${c.packageName}`;
     case 'shell.exec':
       return `shell:${c.command}`;
     case 'service.restart':
@@ -284,21 +360,88 @@ export class ToolRunner {
     this.timers.clear();
   }
 
-  private denial(reason: IrisDenyReason): IrisToolResult {
+  private denial(reason: IrisDenyReason, detail?: string[]): IrisToolResult {
     const level = this.ctx.policy().securityLevel;
-    return { status: reason === 'disabled' ? 'disabled' : 'denied', reason, reply: this.t(`iris.deny.${reason}`, { level }) };
+    // not finding a file, or two files that fit, is no refusal: the model (or the user) can try again with the right name
+    const failed = reason === 'missing' || reason === 'ambiguous' || reason === 'exists';
+    const list = detail?.length ? `\n${this.t('iris.deny.candidates')}\n${detail.map((n) => `- ${n}`).join('\n')}` : '';
+    return {
+      status: reason === 'disabled' ? 'disabled' : failed ? 'failed' : 'denied',
+      reason,
+      reply: this.t(`iris.deny.${reason}`, { level, app: detail?.[0] ?? '' }) + (failed ? list : ''),
+    };
   }
 
-  private check(call: IrisToolCall): { ok: false; reason: IrisDenyReason } | { ok: true; ask: boolean; file: Extract<Resolved, { ok: true }> | null } {
+  /** The file a path names; a name that isn't there is looked for with the usual extensions or in other letter case. */
+  private locate(given: string, level: number, needExisting: boolean, call: IrisToolCall): { ok: true; file: Extract<Resolved, { ok: true }>; via: string } | { ok: false; reason: IrisDenyReason; detail?: string[] } {
+    const r = resolveTarget(given, this.ctx.home, level);
+    if (!r.ok) return { ok: false, reason: r.reason };
+    if (r.exists || !needExisting) return { ok: true, file: r, via: 'exact' };
+    // a tool the policy denies learns nothing about the folder: no list of similar names
+    const early = evaluate(categoryOf(call), this.ctx.policy(), this.ctx.perms());
+    if (early.decision === 'deny') return { ok: false, reason: early.reason };
+    const found = locateExisting(r.path);
+    if (!found.ok) return { ok: false, reason: found.reason, detail: found.candidates };
+    // the file found is held to the same rules (it is in the same folder, but check, never assume)
+    const again = resolveTarget(found.path, this.ctx.home, level);
+    if (!again.ok) return { ok: false, reason: again.reason };
+    return { ok: true, file: again, via: found.via, ...(found.extension ? { ext: found.extension } : {}) } as { ok: true; file: Extract<Resolved, { ok: true }>; via: string };
+  }
+
+  /** The app tools: the app must be installed, the level must allow it, and the app's own switch has the last word. */
+  private appCheck(call: IrisToolCall): { ok: false; reason: IrisDenyReason; detail?: string[] } | { ok: true; ask: boolean } {
+    const policy = this.ctx.policy();
+    const bridge = this.ctx.apps;
+    const state = bridge?.state();
+    let app: GraphApp | null = null;
+    if (call.tool === 'app.intent') app = call.app;
+    else if (call.tool === 'store.search' || call.tool === 'store.install' || call.tool === 'store.remove') app = 'store';
+    else if (call.tool === 'screen.context') app = bridge?.screen().app ?? null;
+    if (!bridge || !state) return { ok: false, reason: 'noapp', detail: [app ?? ''] };
+    if (app && !state.active.includes(app)) return { ok: false, reason: 'noapp', detail: [app] };
+    // the app's records are not the older Settings switches' business: its own row replaces them
+    const d = evaluate(categoryOf(call), policy, { settings: true, readFiles: true, writeFiles: true, terminal: true });
+    if (d.decision === 'deny') return { ok: false, reason: d.reason };
+    let ask = d.decision === 'confirm';
+    const access = app ? state.access[app] : 'allow';
+    if (access === 'block') return { ok: false, reason: 'app', detail: [app!] };
+    if (access === 'ask' && !(call.tool === 'app.intent' && intentClass(call.verb) === 'open')) ask = true;
+    if (call.tool === 'store.install' || call.tool === 'store.remove') {
+      if (call.tool === 'store.remove' && isProtectedPackage(call.packageName)) return { ok: false, reason: 'protected' };
+      // with their own rules, installing software also needs "system settings" not to be blocked
+      if (policy.origin === 'custom-policy') {
+        const sys = evaluate('system_setting', policy, { settings: true, readFiles: true, writeFiles: true, terminal: true });
+        if (sys.decision === 'deny') return { ok: false, reason: sys.reason };
+        ask ||= sys.decision === 'confirm';
+      }
+    }
+    return { ok: true, ask };
+  }
+
+  private check(call: IrisToolCall): { ok: false; reason: IrisDenyReason; detail?: string[] } | { ok: true; ask: boolean; file: Extract<Resolved, { ok: true }> | null; dest: string | null; via: string } {
     const policy = this.ctx.policy();
     let file: Extract<Resolved, { ok: true }> | null = null;
-    if (call.tool === 'file.read' || call.tool === 'file.write' || call.tool === 'file.delete') {
-      const r = resolveTarget(call.path, this.ctx.home, confinement(policy));
-      if (!r.ok) return { ok: false, reason: policy.enabled ? r.reason : 'disabled' };
-      if (call.tool === 'file.delete' && this.ctx.host.isProtected(r.path)) return { ok: false, reason: 'protected' };
-      file = r;
+    let dest: string | null = null;
+    let via = 'exact';
+    if (call.tool === 'app.intent' || call.tool === 'screen.context' || call.tool === 'store.search' || call.tool === 'store.install' || call.tool === 'store.remove') {
+      const a = this.appCheck(call);
+      return a.ok ? { ok: true, ask: a.ask, file: null, dest: null, via } : a;
     }
-    const destructive = call.tool === 'file.write' && !!file && (file.exists || file.sensitive);
+    if (call.tool === 'file.read' || call.tool === 'file.write' || call.tool === 'file.delete' || call.tool === 'file.list' || call.tool === 'file.move') {
+      const given = call.tool === 'file.move' ? call.from : call.path;
+      // anything but creating a file: it must exist, so a near miss is looked for
+      const r = this.locate(given, confinement(policy), call.tool !== 'file.write', call);
+      if (!r.ok) return { ok: false, reason: policy.enabled ? r.reason : 'disabled', ...(r.detail ? { detail: r.detail } : {}) };
+      if ((call.tool === 'file.delete' || call.tool === 'file.move') && this.ctx.host.isProtected(r.file.path)) return { ok: false, reason: 'protected' };
+      file = r.file;
+      via = r.via;
+      if (call.tool === 'file.move') {
+        const d = this.moveTarget(call.to, r.file.path, confinement(policy));
+        if (!d.ok) return d;
+        dest = d.path;
+      }
+    }
+    const destructive = (call.tool === 'file.write' && !!file && (file.exists || file.sensitive)) || call.tool === 'file.move';
     const d = evaluate(categoryOf(call), policy, this.ctx.perms(), destructive);
     if (d.decision === 'deny') return { ok: false, reason: d.reason };
     let ask = d.decision === 'confirm';
@@ -309,7 +452,26 @@ export class ToolRunner {
       if (shell.decision === 'deny') return { ok: false, reason: shell.reason };
       ask ||= shell.decision === 'confirm';
     }
-    return { ok: true, ask, file };
+    return { ok: true, ask, file, dest, via };
+  }
+
+  /**
+   * Where a move goes: into the folder when `to` is one (or ends in a slash), else that name.
+   * A name without an extension keeps the one the file has. Never over an existing file.
+   */
+  private moveTarget(to: string, from: string, level: number): { ok: true; path: string } | { ok: false; reason: IrisDenyReason; detail?: string[] } {
+    const asFolder = to.endsWith('/');
+    let r = resolveTarget(to, this.ctx.home, level);
+    if (!r.ok) return { ok: false, reason: r.reason };
+    let target = r.path;
+    if (asFolder || (r.exists && statSync(r.path).isDirectory())) target = path.join(r.path, path.basename(from));
+    else if (!path.extname(target) && path.extname(from)) target += path.extname(from);
+    r = resolveTarget(target, this.ctx.home, level);
+    if (!r.ok) return { ok: false, reason: r.reason };
+    if (r.exists) return { ok: false, reason: 'exists', detail: [path.basename(r.path)] };
+    if (!existsSync(path.dirname(r.path))) return { ok: false, reason: 'missing', detail: [] };
+    if (r.sensitive && this.ctx.policy().securityLevel > 0) return { ok: false, reason: 'protected' };
+    return { ok: true, path: r.path };
   }
 
   /** One sentence saying what the call does ("Turn off Bluetooth"). */
@@ -344,6 +506,25 @@ export class ToolRunner {
         return this.t('iris.ask.write');
       case 'file.delete':
         return this.t('iris.ask.delete');
+      case 'file.list':
+        return this.t('iris.ask.list');
+      case 'file.move':
+        return this.t('iris.ask.move');
+      case 'app.intent':
+        return this.t(`iris.do.intent.${call.verb}`, { app: this.t(`iris.app.${call.app}`), what: call.target ?? '' });
+      case 'screen.context':
+        return this.t('iris.do.screen');
+      case 'store.search':
+        return this.t('iris.do.storeSearch', { query: call.query });
+      case 'store.install':
+      case 'store.remove': {
+        const info = this.ctx.apps?.store.info(call.packageName, call.source);
+        const name = info?.name ?? call.name ?? call.packageName;
+        const size = info?.sizeBytes ? ` · ${this.number(info.sizeBytes / 1024 ** 2, 1)} MB` : '';
+        const source = this.t(`store.source.${call.source}`);
+        if (call.tool === 'store.install') return this.t('iris.ask.install', { name, source: source + size });
+        return this.t(call.purgeData ? 'iris.ask.removePurge' : 'iris.ask.remove', { name, source });
+      }
       case 'shell.exec':
         return this.t('iris.ask.shell');
       case 'service.restart':
@@ -356,15 +537,21 @@ export class ToolRunner {
   }
 
   /** The exact thing to be approved: the command, or the file's path. */
-  private subject(call: IrisToolCall, file: string | null): string {
+  private subject(call: IrisToolCall, file: string | null, dest: string | null = null): string {
     if (call.tool === 'shell.exec') return call.command;
-    if (call.tool === 'file.read' || call.tool === 'file.write' || call.tool === 'file.delete') return file ?? call.path;
+    if (call.tool === 'file.read' || call.tool === 'file.write' || call.tool === 'file.delete' || call.tool === 'file.list') return file ?? call.path;
+    if (call.tool === 'file.move') return `${file ?? call.from}\n→ ${dest ?? call.to}`;
+    if (call.tool === 'app.intent') {
+      // everything that would be written, never a shortened version
+      return [call.target, call.content, ...Object.entries(call.options ?? {}).map(([k, v]) => `${k}: ${v}`)].filter(Boolean).join('\n');
+    }
+    if (call.tool === 'store.install' || call.tool === 'store.remove') return call.packageName;
     return '';
   }
 
-  private question(call: IrisToolCall, file: string | null, engine: IrisEngine): ConfirmRequest {
+  private question(call: IrisToolCall, file: string | null, engine: IrisEngine, dest: string | null = null): ConfirmRequest {
     const who = engine === 'iris-pulse' ? 'Iris Pulse' : engine;
-    const parts = [this.summary(call), this.subject(call, file)];
+    const parts = [this.summary(call), this.subject(call, file, dest)];
     // everything that would be written, never a shortened version of what is being approved
     if (call.tool === 'file.write') parts.push(call.content);
     return { title: this.t('iris.ask.title', { who }), message: parts.filter(Boolean).join('\n\n') };
@@ -391,7 +578,7 @@ export class ToolRunner {
     if (!READ_ONLY.has(call.tool)) return null;
     const checked = this.check(call);
     if (!checked.ok || checked.ask) return null;
-    const outcome = await this.execute(call, null).catch(() => null);
+    const outcome = await this.execute(call, null, null, 'exact').catch(() => null);
     return outcome?.ok ? outcome.reply : null;
   }
 
@@ -407,8 +594,10 @@ export class ToolRunner {
     this.syncGrants();
     let checked = this.check(call);
     if (!checked.ok) {
-      log('blocked', 'denied');
-      return this.denial(checked.reason);
+      const result = this.denial(checked.reason, checked.detail);
+      // a file that isn't there is a failed try, not a refusal
+      log(result.status === 'failed' ? 'not-needed' : 'blocked', result.status === 'failed' ? 'failed' : 'denied');
+      return result;
     }
     let approval: IrisAuditEntry['approval'] = 'not-needed';
     const key = `${category}:${grantKey(call)}`;
@@ -418,7 +607,7 @@ export class ToolRunner {
         log('blocked', 'denied');
         return this.denial('locked');
       } else {
-        const request = this.question(call, checked.file?.path ?? null, engine);
+        const request = this.question(call, checked.file?.path ?? null, engine, checked.dest);
         let answered: Promise<ConfirmAnswer>;
         // a card has its answer already; only dialogs wait their turn on screen
         if (opts.confirm) answered = opts.confirm(request);
@@ -434,9 +623,9 @@ export class ToolRunner {
         approval = 'approved';
         // the level, a switch or the file may have changed while the question was open
         const again = this.check(call);
-        if (!again.ok || again.file?.path !== checked.file?.path) {
+        if (!again.ok || again.file?.path !== checked.file?.path || again.dest !== checked.dest) {
           log('blocked', 'denied');
-          return this.denial(again.ok ? 'protected' : again.reason);
+          return this.denial(again.ok ? 'protected' : again.reason, again.ok ? undefined : again.detail);
         }
         checked = again;
         if (answer === 'session') this.grants.add(key);
@@ -444,7 +633,7 @@ export class ToolRunner {
     }
     let outcome: Outcome;
     try {
-      outcome = await this.execute(call, checked.file);
+      outcome = await this.execute(call, checked.file, checked.dest, checked.via);
     } catch (e) {
       console.error(`[iris] ${call.tool} failed:`, (e as Error).message);
       outcome = { ok: false, reply: this.t('iris.reply.failed') };
@@ -454,7 +643,7 @@ export class ToolRunner {
     return { status, reply: outcome.reply, ...(outcome.output !== undefined ? { output: outcome.output } : {}) };
   }
 
-  private async execute(call: IrisToolCall, file: Extract<Resolved, { ok: true }> | null): Promise<Outcome> {
+  private async execute(call: IrisToolCall, file: Extract<Resolved, { ok: true }> | null, dest: string | null, via: string): Promise<Outcome> {
     const { host } = this.ctx;
     const ok = (key: string, vars?: Record<string, string | number>): Outcome => ({ ok: true, reply: this.t(key, vars) });
     const no = (key = 'iris.reply.failed', vars?: Record<string, string | number>): Outcome => ({ ok: false, reply: this.t(key, vars) });
@@ -544,6 +733,38 @@ export class ToolRunner {
       case 'file.delete': {
         if (!file!.exists || !host.trash(file!.path)) return no();
         return ok('iris.reply.file.trashed', { name: path.basename(file!.path) });
+      }
+      case 'file.list': {
+        if (!statSync(file!.path).isDirectory()) return no('iris.reply.file.notFolder', { name: path.basename(file!.path) });
+        const { lines, total } = listFolder(file!.path);
+        return { ok: true, reply: this.t('iris.reply.file.listed', { name: path.basename(file!.path) || file!.path, count: total }), output: lines.join('\n') };
+      }
+      case 'file.move': {
+        if (!file!.exists || !dest) return no();
+        // (the destination was checked not to exist; renameSync would silently replace one that appeared since)
+        if (existsSync(dest)) return no('iris.deny.exists', { app: path.basename(dest) });
+        renameSync(file!.path, dest);
+        const found = via !== 'exact' ? ` ${this.t('iris.reply.file.foundAs', { found: path.basename(file!.path), said: path.basename(call.from) })}` : '';
+        return { ok: true, reply: this.t('iris.reply.file.moved', { from: path.basename(file!.path), to: dest }) + found };
+      }
+      case 'app.intent': {
+        const r = await this.ctx.apps!.intent({ app: call.app, verb: call.verb, ...(call.target !== undefined ? { target: call.target } : {}), ...(call.content !== undefined ? { content: call.content } : {}), ...(call.options ? { options: call.options } : {}) });
+        return { ok: r.ok, reply: r.reply, ...(r.output !== undefined ? { output: r.output } : {}) };
+      }
+      case 'screen.context': {
+        const s = this.ctx.apps!.screen();
+        return s.text ? { ok: true, reply: this.t('iris.reply.screen'), output: s.text } : ok('iris.reply.screen.none');
+      }
+      case 'store.search': {
+        const out = await this.ctx.apps!.store.search(call.query);
+        return out ? { ok: true, reply: this.t('iris.reply.store.found'), output: out } : ok('iris.reply.store.none');
+      }
+      case 'store.install':
+      case 'store.remove': {
+        const store = this.ctx.apps!.store;
+        if (!store.info(call.packageName, call.source)) return no('iris.reply.store.unknown', { name: call.packageName });
+        const r = call.tool === 'store.install' ? await store.install(call.packageName, call.source) : await store.remove(call.packageName, call.source, call.purgeData);
+        return r.ok ? { ok: true, reply: r.message } : { ok: false, reply: r.message };
       }
       case 'shell.exec': {
         const r = await host.shell(call.command);

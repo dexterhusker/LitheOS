@@ -43,6 +43,7 @@ import { AuditLedger } from './audit';
 import { IrisChat } from './chat';
 import { IrisCore } from './core';
 import { download, type DownloadOptions } from './download';
+import { appsBridge } from './appsbridge';
 import { registryItems, systemHost } from './host';
 import { ModelStore, VoiceStore } from './models';
 import { customPolicy, loadPolicy, widens, type LoadedPolicy } from './policy';
@@ -326,6 +327,7 @@ export function startIris(): void {
   let followUp: () => void = () => undefined;
   const iris = new IrisCore({
     host: systemHost,
+    apps: appsBridge,
     home: HOME,
     lang: () => getSettings().language,
     locked: () => isLocked(),

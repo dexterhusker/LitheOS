@@ -1,0 +1,16 @@
+[Desktop Entry]
+# Stands in for the LitheOS app (the Store's package puts it on the system); LitheOS lists the app itself
+# (system/apps/index.ts), so this entry stays hidden. It is here for xdg-open and default-app choices.
+Type=Application
+Name=Monitor
+Name[es]=Monitor
+Name[ca]=Monitor
+Comment=Processors, memory, processes and video memory at a glance
+Comment[es]=Procesador, memoria, procesos y memoria de vídeo de un vistazo
+Comment[ca]=Processador, memòria, processos i memòria de vídeo d'un cop d'ull
+Icon=lithe-monitor
+Exec=lithe-ctl app monitor
+NoDisplay=true
+X-Lithe-App=monitor
+Categories=System;Monitor;
+Keywords=activity;processes;cpu;memory;vram;gpu;task manager;

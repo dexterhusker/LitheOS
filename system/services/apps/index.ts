@@ -87,6 +87,17 @@ export function registerInternalApp(app: InternalApp): void {
   internalApps.set(app.id, app);
 }
 
+/**
+ * An internal app was installed or removed while LitheOS runs (the App Store): the list is
+ * rebuilt, so the launcher, Spotlight, Iris Pulse and the Dock follow at once.
+ */
+export function setInternalApp(app: InternalApp | string, present: boolean): void {
+  if (present && typeof app !== 'string') internalApps.set(app.id, app);
+  else internalApps.delete(typeof app === 'string' ? app : app.id);
+  if (started) rebuild();
+}
+let started = false;
+
 export const onAppsChange = (cb: () => void) => changeListeners.add(cb);
 
 const appDirs = () => dataDirs().map((d) => path.join(d, 'applications'));
@@ -283,6 +294,7 @@ export async function launchDesktopFile(file: string, files: string[] = []): Pro
 }
 
 export function startApps(): void {
+  started = true;
   setIconTheme(getSettings().appearance.iconTheme);
   rebuild();
   handle('apps:launch', (_e, id, files, newWindow) => {

@@ -1,4 +1,7 @@
 import { useState } from 'react';
+import { useSettings } from '../../app/mount';
+import { useTopic } from '../../app/hooks';
+import { APP_ACCESS, type AppAccess, type GraphApp } from '../../graph';
 import { t, type TranslationKey } from '../../i18n';
 import { IRIS_ACCESS, IRIS_CAPABILITIES, IRIS_CUSTOM_CAPS, type IrisAccess, type IrisPermissionsPatch, type IrisState } from '../../iris';
 import type { Settings } from '../../settingsSchema';
@@ -95,6 +98,43 @@ function PermissionRows({ s, perms }: { s: IrisState; perms: Settings['iris']['p
           </Row>
         );
       })}
+    </>
+  );
+}
+
+/**
+ * What Iris may do with each LitheOS app (Notes, Tasks...): Allow, Ask each time or Block, one
+ * row per installed app. It narrows what the security level (or the user's own permissions)
+ * allow and never widens it: where the level says no, the row says so. An app that is
+ * installed gets its row at once; removing it takes the row away.
+ */
+export function AppAccessCard({ s }: { s: IrisState }) {
+  const active = useTopic<GraphApp[]>(window.lithe?.graph.apps, []);
+  const access = useSettings().iris.apps;
+  // app records and installing software are held to the level like file work: from level 3 on, no
+  const capped = s.policy.enabled && s.policy.source !== 'invalid' && s.policy.followSecurityLevel && s.policy.level > 2;
+  const rows: GraphApp[] = [...active.filter((a) => a !== 'store'), ...(active.includes('store') ? (['store'] as const) : [])];
+  return (
+    <>
+      <Card>
+        {rows.length === 0 && <p className="lithe-row px-4 py-3 text-[12.5px] text-muted">{t('iris.apps.none')}</p>}
+        {rows.map((app) => {
+          const name = t(k(`iris.app.${app}`));
+          return (
+            <Row key={app} label={name} description={t(k(`iris.app.${app}.desc`))} disabled={capped} badge={capped ? <Badge tone="warning">{t('settings.iris.cap.blocked', { level: s.policy.level })}</Badge> : undefined}>
+              <span data-app={app} className={capped ? 'pointer-events-none opacity-50' : ''}>
+                <Segmented<AppAccess>
+                  label={name}
+                  value={capped ? 'block' : access[app]}
+                  options={[...APP_ACCESS].reverse().map((v) => ({ value: v, label: t(k(`iris.access.${v}`)) }))}
+                  onChange={(v) => window.lithe?.settings.set({ iris: { apps: { [app]: v } } })}
+                />
+              </span>
+            </Row>
+          );
+        })}
+      </Card>
+      <Note>{t('iris.apps.note')}</Note>
     </>
   );
 }

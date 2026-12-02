@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The AppStream metadata the App Store shows (docs/litheos_app_store_architecture_specification.md §3A). -->
+<component type="desktop-application">
+  <id>org.litheos.tasks</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-LitheOS</project_license>
+  <name>Tasks</name>
+  <name xml:lang="es">Tareas</name>
+  <name xml:lang="ca">Tasques</name>
+  <summary>Lists and reminders with Today, Scheduled and Flagged views</summary>
+  <summary xml:lang="es">Listas y recordatorios con vistas Hoy, Programadas y Marcadas</summary>
+  <summary xml:lang="ca">Llistes i recordatoris amb vistes Avui, Programades i Marcades</summary>
+  <description>
+    <p>Tasks keeps your to-dos and reminders on this computer. Smart views show what is due today, what is scheduled and what you flagged. Checklist items in your notes can become tasks, and Iris can add and read them for you.</p>
+    <p xml:lang="es">Tareas guarda tus pendientes y recordatorios en este equipo. Las vistas inteligentes muestran lo que vence hoy, lo programado y lo marcado. Los elementos de lista de tus notas pueden convertirse en tareas, e Iris puede añadirlas y leerlas por ti.</p>
+    <p xml:lang="ca">Tasques desa les teves pendents i recordatoris en aquest equip. Les vistes intel·ligents mostren què venç avui, què està programat i què has marcat. Els elements de llista de les teves notes poden convertir-se en tasques, i Iris les pot afegir i llegir per tu.</p>
+  </description>
+  <launchable type="desktop-id">lithe-tasks.desktop</launchable>
+  <provides><id>lithe-tasks.desktop</id></provides>
+  <pkgname>lithe-tasks</pkgname>
+  <categories>
+    <category>Office</category>
+    <category>ProjectManagement</category>
+    <category>Utility</category>
+  </categories>
+  <keywords>
+    <keyword>tasks</keyword>
+    <keyword>todo</keyword>
+    <keyword>reminders</keyword>
+    <keyword>checklist</keyword>
+  </keywords>
+  <content_rating type="oars-1.1"/>
+  <developer id="org.litheos"><name>LitheOS</name></developer>
+</component>

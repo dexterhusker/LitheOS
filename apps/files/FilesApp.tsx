@@ -352,6 +352,8 @@ export function FilesApp() {
     else if (ev.key === 'Backspace' || (ev.altKey && ev.key === 'ArrowLeft')) back();
     else if (ev.altKey && ev.key === 'ArrowRight') forward();
     else if (ev.altKey && ev.key === 'ArrowUp' && cwd && !inTrash) go(parentOf(cwd));
+    // the space bar looks at the selected file in Preview (and closes it again from there)
+    else if (ev.key === ' ' && !ctrl && paths.length === 1 && shown.find((x) => x.path === paths[0])?.kind === 'file') void lithe?.apps.launch('lithe:preview', [paths[0]!]);
     else if (ev.key === 'Delete') void trash(paths);
     else if (ev.key === 'F2' && paths.length === 1) setRenaming(paths[0]!);
     else if (ctrl && ev.key.toLowerCase() === 'a') setSelected(new Set(shown.map((x) => x.path)));

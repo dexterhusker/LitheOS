@@ -1,0 +1,17 @@
+[Desktop Entry]
+# Stands in for the LitheOS app (the Store's package puts it on the system); LitheOS lists the app itself
+# (system/apps/index.ts), so this entry stays hidden. It is here for xdg-open and default-app choices.
+Type=Application
+Name=Notes
+Name[es]=Notas
+Name[ca]=Notes
+Comment=Fast Markdown notes kept as plain files
+Comment[es]=Notas rápidas en Markdown guardadas como archivos simples
+Comment[ca]=Notes ràpides en Markdown desades com a fitxers simples
+Icon=lithe-notes
+Exec=lithe-ctl app notes %F
+NoDisplay=true
+X-Lithe-App=notes
+Categories=Office;TextEditor;Utility;
+MimeType=text/markdown;
+Keywords=notes;markdown;memo;scratchpad;

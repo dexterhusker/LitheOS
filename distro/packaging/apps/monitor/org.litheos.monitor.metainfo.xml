@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The AppStream metadata the App Store shows (docs/litheos_app_store_architecture_specification.md §3A). -->
+<component type="desktop-application">
+  <id>org.litheos.monitor</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-LitheOS</project_license>
+  <name>Monitor</name>
+  <name xml:lang="es">Monitor</name>
+  <name xml:lang="ca">Monitor</name>
+  <summary>Processors, memory, processes and video memory at a glance</summary>
+  <summary xml:lang="es">Procesador, memoria, procesos y memoria de vídeo de un vistazo</summary>
+  <summary xml:lang="ca">Processador, memòria, processos i memòria de vídeo d'un cop d'ull</summary>
+  <description>
+    <p>Monitor is an Activity Monitor for LitheOS. It shows live processor and memory use, every process with the memory it holds on the graphics card, and system services that failed. It reads /proc, nvidia-smi and systemd only while its window is open.</p>
+    <p xml:lang="es">Monitor es un Monitor de actividad para LitheOS. Muestra el uso de procesador y memoria en vivo, cada proceso con la memoria que ocupa en la tarjeta gráfica y los servicios del sistema que han fallado. Lee /proc, nvidia-smi y systemd solo mientras su ventana está abierta.</p>
+    <p xml:lang="ca">Monitor és un Monitor d'activitat per a LitheOS. Mostra l'ús de processador i memòria en viu, cada procés amb la memòria que ocupa a la targeta gràfica i els serveis del sistema que han fallat. Llegeix /proc, nvidia-smi i systemd només mentre la finestra és oberta.</p>
+  </description>
+  <launchable type="desktop-id">lithe-monitor.desktop</launchable>
+  <provides><id>lithe-monitor.desktop</id></provides>
+  <pkgname>lithe-monitor</pkgname>
+  <categories>
+    <category>System</category>
+    <category>Monitor</category>
+  </categories>
+  <keywords>
+    <keyword>activity</keyword>
+    <keyword>processes</keyword>
+    <keyword>cpu</keyword>
+    <keyword>memory</keyword>
+    <keyword>vram</keyword>
+    <keyword>gpu</keyword>
+    <keyword>task manager</keyword>
+  </keywords>
+  <content_rating type="oars-1.1"/>
+  <developer id="org.litheos"><name>LitheOS</name></developer>
+</component>

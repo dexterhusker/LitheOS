@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { createContext, useContext, useEffect, useRef } from 'react';
 import { t, type TranslationKey } from '../../i18n';
 import { irisTierInfo, isIrisTier, type IrisCard, type IrisCardDecision, type IrisConversation, type IrisEngine, type IrisMessage, type IrisState } from '../../iris';
 import { bytes } from '../bytes';
@@ -39,11 +39,15 @@ export const attachmentName = (a: { kind: string; label: string; detail: string 
 
 export const AttachmentIcon = ({ kind }: { kind: string }) => (kind === 'folder' ? <FolderIcon size={13} /> : kind === 'terminal' ? <TerminalIcon size={13} /> : <DocumentIcon size={13} />);
 
+/** The quick search shows the same cards smaller: status in one line, the exact thing being approved, the buttons. */
+const CompactContext = createContext(false);
+
 function CardView({ card, onOpen }: { card: IrisCard; onOpen?: (id: string) => void }) {
+  const compact = useContext(CompactContext);
   const answer = (decision: IrisCardDecision) => void window.lithe?.iris.answerCard(card.id, decision);
   const pending = card.state === 'pending';
   return (
-    <div className={`my-2 rounded-md border bg-surface-solid p-3 ${pending ? 'border-accent' : 'border-line'}`}>
+    <div className={`rounded-md border bg-surface-solid ${compact ? 'my-1 p-2' : 'my-2 p-3'} ${pending ? 'border-accent' : 'border-line'}`}>
       <div className="flex items-start gap-2">
         <ShieldIcon size={15} className={`mt-[2px] shrink-0 ${pending ? 'text-accent' : 'text-muted'}`} />
         <p className="min-w-0 flex-1 text-[13px] font-medium text-text">{card.title}</p>
@@ -53,7 +57,7 @@ function CardView({ card, onOpen }: { card: IrisCard; onOpen?: (id: string) => v
         )}
       </div>
       {/* the exact command or path being approved, whole */}
-      {card.detail && <pre className="mb-0 mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-sm bg-bg px-2.5 py-1.5 font-mono text-[12px] text-text [user-select:text]">{card.detail}</pre>}
+      {card.detail && <pre className={`mb-0 mt-2 ${compact ? 'max-h-24' : 'max-h-40'} overflow-auto whitespace-pre-wrap break-all rounded-sm bg-bg px-2.5 py-1.5 font-mono text-[12px] text-text [user-select:text]`}>{card.detail}</pre>}
       {card.diff && (
         <pre className="mb-0 mt-2 max-h-52 overflow-auto rounded-sm bg-bg px-2.5 py-1.5 font-mono text-[12px] leading-relaxed [user-select:text]">
           {card.diff.map((l, i) => (
@@ -74,7 +78,7 @@ function CardView({ card, onOpen }: { card: IrisCard; onOpen?: (id: string) => v
         </div>
       )}
       {card.reply && !pending && <p className="mt-1.5 text-[12px] text-muted [user-select:text]">{card.reply}</p>}
-      {card.output && <CodeBlock language="" code={card.output} maxHeight={140} onOpen={onOpen ? () => onOpen(`${card.id}:out`) : undefined} />}
+      {card.output && <CodeBlock language="" code={card.output} maxHeight={compact ? 90 : 140} onOpen={onOpen ? () => onOpen(`${card.id}:out`) : undefined} />}
     </div>
   );
 }
@@ -174,11 +178,14 @@ export function Conversation({
   state,
   onOpen,
   className = '',
+  compact = false,
 }: {
   conversation: IrisConversation;
   state: IrisState;
   onOpen?: (artifact: string) => void;
   className?: string;
+  /** Smaller cards (the quick search). */
+  compact?: boolean;
 }) {
   const box = useRef<HTMLDivElement>(null);
   // follow the answer as it is written, unless the reader scrolled up
@@ -198,11 +205,13 @@ export function Conversation({
         stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
       }}
     >
-      <div className="mx-auto flex max-w-[760px] flex-col gap-4 px-4 py-4">
-        {conversation.messages.map((m) => (
-          <MessageView key={m.id} m={m} state={state} onOpen={onOpen} />
-        ))}
-      </div>
+      <CompactContext.Provider value={compact}>
+        <div className={`mx-auto flex max-w-[760px] flex-col px-4 ${compact ? 'gap-2 py-2' : 'gap-4 py-4'}`}>
+          {conversation.messages.map((m) => (
+            <MessageView key={m.id} m={m} state={state} onOpen={onOpen} />
+          ))}
+        </div>
+      </CompactContext.Provider>
     </div>
   );
 }

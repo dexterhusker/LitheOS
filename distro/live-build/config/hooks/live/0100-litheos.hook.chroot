@@ -14,6 +14,16 @@ chown root:root /usr/local/sbin/lithe-install /usr/local/sbin/lithe-admin /usr/l
 chmod 755 /usr/local/sbin/lithe-install /usr/local/sbin/lithe-admin /usr/local/sbin/lithe-security
 mkdir -p /var/lib/lithe
 
+# The App Store: its root helper, and the optional apps as .deb files in the offline pool. They
+# are installed here so apt (and so the Store) knows they are there; Remove then works at once.
+chown root:root /usr/libexec/lithe /usr/libexec/lithe/lithe-pkg-helper
+chmod 755 /usr/libexec/lithe/lithe-pkg-helper
+chown -R root:root /usr/share/lithe/repo /etc/apt/sources.list.d/lithe-local.sources /etc/apt/sources.list.d/lithe-remote.sources
+chown root:root /usr/share/polkit-1/actions/org.litheos.store.manage-packages.policy
+chmod 644 /usr/share/polkit-1/actions/org.litheos.store.manage-packages.policy
+dpkg -i /usr/share/lithe/repo/lithe-runtime_*_all.deb /usr/share/lithe/repo/lithe-notes_*_all.deb /usr/share/lithe/repo/lithe-tasks_*_all.deb /usr/share/lithe/repo/lithe-monitor_*_all.deb /usr/share/lithe/repo/lithe-preview_*_all.deb
+test -f /usr/lib/lithe/apps/.managed
+
 # Security levels decide when these run, so none is on by itself. USBGuard above all: its
 # package enables it with a list of the devices of the computer that built the ISO, which
 # would block the keyboard and mouse everywhere else.

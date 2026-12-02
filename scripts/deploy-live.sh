@@ -55,6 +55,13 @@ npm run build
 echo "==> 3/5 The root helper"
 SBIN=distro/live-build/config/includes.chroot/usr/local/sbin
 sudo install -m 755 -o root -g root "$SBIN/lithe-admin" /usr/local/sbin/lithe-admin
+# the App Store's helper (and its polkit file, for the day there is an authentication agent)
+LIBEXEC=distro/live-build/config/includes.chroot/usr/libexec/lithe
+sudo install -d -m 755 -o root -g root /usr/libexec/lithe
+sudo install -m 755 -o root -g root "$LIBEXEC/lithe-pkg-helper" /usr/libexec/lithe/lithe-pkg-helper
+if [[ -d /usr/share/polkit-1/actions ]]; then
+  sudo install -m 644 -o root -g root distro/live-build/config/includes.chroot/usr/share/polkit-1/actions/org.litheos.store.manage-packages.policy /usr/share/polkit-1/actions/
+fi
 
 echo "==> 4/5 Installing the build"
 commit=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)

@@ -1,4 +1,4 @@
-import { classify, pickTier, type Complexity, type PromptFacts } from './auto';
+import { classify, pickTier, wantsTools, type Complexity, type PromptFacts } from './auto';
 import { rmSync, statfsSync } from 'node:fs';
 import path from 'node:path';
 import {
@@ -414,6 +414,11 @@ export class IrisCore {
 
   // ------------------------------------------------------------------ Pulse and tools
 
+  /** The installed apps and the user's Allow / Ask / Block for each (what the app tools are built from). */
+  appsView() {
+    return this.d.apps?.state();
+  }
+
   /** The policy being obeyed. */
   policyNow() {
     return this.policy.policy;
@@ -471,26 +476,36 @@ export class IrisCore {
   }
 
   /** Why no model can answer right now, or the tier that would. `smallest`: for quick questions. */
-  chatTier(smallest: boolean, prompt?: { text: string } & PromptFacts): { tier: IrisTierId; auto?: Complexity } | { error: 'disabled' | 'no-model' | 'off' } {
+  chatTier(smallest: boolean, prompt?: { text: string } & PromptFacts): { tier: IrisTierId; auto?: Complexity; weakTools?: boolean } | { error: 'disabled' | 'no-model' | 'off' } {
     if (!this.llmAllowed) return { error: 'disabled' };
     const installed = this.d.store.installed();
     if (!installed.length) return { error: 'no-model' };
     if (!this.d.settings().llm) return { error: 'off' };
     // Iris Auto: only what is downloaded, the one that suits this message; the router ends the
     // model in memory before loading another (never two on the card)
+    // Work on files, notes, tasks and apps needs a tier that calls tools dependably; Iris
+    // Spark answers and quick questions only (it is the quick search's usual pick).
+    const needTools = !!prompt && wantsTools(prompt.text);
+    const weak = (tier: IrisTierId) => needTools && !irisTierInfo(tier).reliableTools;
     if (this.auto && !smallest && prompt) {
       const complexity = classify(prompt.text, prompt);
-      const picked = pickTier(complexity, installed, this.d.hardware(), this.useGpu);
+      const picked = pickTier(complexity, installed, this.d.hardware(), this.useGpu, needTools);
       if (!picked) return { error: 'no-model' };
       if (picked !== this.autoTier) {
         this.autoTier = picked;
         this.seen.selected = picked;
         this.emit();
       }
-      return { tier: picked, auto: complexity };
+      return { tier: picked, auto: complexity, ...(weak(picked) ? { weakTools: true } : {}) };
     }
-    const tier = smallest ? installed[0]! : this.selected();
-    return tier ? { tier } : { error: 'no-model' };
+    if (smallest) {
+      // the quick search: the lightest tier, unless the message is file or app work
+      const picked = needTools ? pickTier('light', installed, this.d.hardware(), this.useGpu, true) : installed[0]!;
+      return picked ? { tier: picked, ...(weak(picked) ? { weakTools: true } : {}) } : { error: 'no-model' };
+    }
+    // a tier the user chose themselves is respected
+    const tier = this.selected();
+    return tier ? { tier, ...(weak(tier) ? { weakTools: true } : {}) } : { error: 'no-model' };
   }
 
   async routeFast(text: string, dryRun = false, source?: IrisSource): Promise<IrisRouteResult> {

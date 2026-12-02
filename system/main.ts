@@ -33,6 +33,7 @@ import { startDaylight } from './services/daylight';
 import { startInput } from './services/input';
 import { irisCommand, startIris } from './services/iris';
 import { startMonitor } from './services/monitor';
+import { startSuite } from './services/suite';
 import { startMedia } from './services/media';
 import { startDisplay } from './services/display';
 import { startStorage } from './services/storage';
@@ -136,6 +137,7 @@ app.whenReady().then(async () => {
   startPrinters();
   startDiagnostics();
   startGaming();
+  startSuite(); // Notes, Tasks, Monitor, Preview, the Store and the Personal Graph
   startIris(); // after apps, edition and security (its registry and policy)
   startSurfaceIpc();
   startPopups();
@@ -154,7 +156,7 @@ app.whenReady().then(async () => {
     // Settings also takes a page name (lithe-ctl app settings bluetooth)
     const files = args
       .map((a) => (a.startsWith('file://') ? decodeURIComponent(a.slice(7)) : a))
-      .filter((a) => path.isAbsolute(a) || ((appId === 'lithe:settings' || appId === 'lithe:iris') && /^[a-z-]{1,30}(#[a-z0-9-]{1,40})?$/.test(a)));
+      .filter((a) => path.isAbsolute(a) || ((appId === 'lithe:settings' || appId === 'lithe:iris' || appId === 'lithe:store') && /^[a-z-]{1,30}(#[a-z0-9-]{1,40})?$/.test(a)));
     const res = await launchApp(appId, files);
     return res.ok ? undefined : res.error;
   });
@@ -190,7 +192,7 @@ app.whenReady().then(async () => {
     startSwitcher();
   } else {
     createTip();
-    openLitheApp(process.env.LITHE_OPEN_APP || 'settings');
+    openLitheApp(process.env.LITHE_OPEN_APP || 'settings', (process.env.LITHE_OPEN_ARGS ?? '').split('|').filter(Boolean));
   }
 });
 

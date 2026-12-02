@@ -11,6 +11,7 @@
  * files out there have it; migrate in system/services/settings instead.
  */
 import { isLanguage, type Language } from './i18n';
+import { APP_ACCESS, DEFAULT_APP_ACCESS } from './graph';
 import { IRIS_TIER_IDS, IRIS_VOICE_MODEL_IDS, validWakePhrase } from './iris';
 
 export interface Spec<T> {
@@ -520,6 +521,17 @@ export const SETTINGS = group({
     idleUnload: bool(true),
     /** Free the graphics card while a game runs. */
     gamingHandoff: bool(true),
+    /**
+     * Per app: what Iris may do with its records (Notes, Tasks...) and the Store. It can only
+     * narrow what the security level (or the user's own permissions) allow, never widen them.
+     */
+    apps: group({
+      notes: oneOf(APP_ACCESS, DEFAULT_APP_ACCESS.notes),
+      tasks: oneOf(APP_ACCESS, DEFAULT_APP_ACCESS.tasks),
+      monitor: oneOf(APP_ACCESS, DEFAULT_APP_ACCESS.monitor),
+      preview: oneOf(APP_ACCESS, DEFAULT_APP_ACCESS.preview),
+      store: oneOf(APP_ACCESS, DEFAULT_APP_ACCESS.store),
+    }),
     perms: group({
       settings: bool(true),
       readFiles: bool(false),

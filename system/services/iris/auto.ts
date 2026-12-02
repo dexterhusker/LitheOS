@@ -1,3 +1,4 @@
+import { wantsTools } from '../../../shared/irisWork';
 import { compatOf, fitsGpu, IRIS_TIER_IDS, irisTierInfo, type IrisHardware, type IrisTierId } from '../../../shared/iris';
 
 /**
@@ -7,6 +8,8 @@ import { compatOf, fitsGpu, IRIS_TIER_IDS, irisTierInfo, type IrisHardware, type
  * Iris Pulse is not a choice here: it already answers whole-sentence commands before any model
  * is asked (services/iris/pulse), so what reaches this is what Pulse did not understand.
  */
+
+export { wantsTools };
 
 export type Complexity = 'light' | 'standard' | 'heavy';
 
@@ -62,13 +65,16 @@ const rank = (t: IrisTierId): number => IRIS_TIER_IDS.indexOf(t);
  * so a switch from one tier to another never needs more than the card has. Nothing usable
  * downloaded: the lightest one there is. Null: nothing downloaded.
  */
-export function pickTier(complexity: Complexity, installed: readonly IrisTierId[], hw: IrisHardware, onGpu: boolean): IrisTierId | null {
+export function pickTier(complexity: Complexity, installed: readonly IrisTierId[], hw: IrisHardware, onGpu: boolean, needTools = false): IrisTierId | null {
   const have = IRIS_TIER_IDS.filter((t) => installed.includes(t));
   if (!have.length) return null;
   const usable = have.filter((t) => compatOf(t, hw) !== 'exceeds' && (!onGpu || irisTierInfo(t).minVram === null || fitsGpu(irisTierInfo(t), hw)));
   if (!usable.length) return have[0]!;
-  if (complexity === 'light') return usable[0]!;
-  if (complexity === 'heavy') return usable[usable.length - 1]!;
+  // work on files and apps goes to a tier that calls tools dependably, if one can run here
+  const reliable = needTools ? usable.filter((t) => irisTierInfo(t).reliableTools) : [];
+  const pool = reliable.length ? reliable : usable;
+  if (complexity === 'light') return pool[0]!;
+  if (complexity === 'heavy') return pool[pool.length - 1]!;
   // standard: the one nearest Iris Core; between two equally near, the stronger
-  return [...usable].sort((a, b) => Math.abs(rank(a) - 1) - Math.abs(rank(b) - 1) || rank(b) - rank(a))[0]!;
+  return [...pool].sort((a, b) => Math.abs(rank(a) - 1) - Math.abs(rank(b) - 1) || rank(b) - rank(a))[0]!;
 }

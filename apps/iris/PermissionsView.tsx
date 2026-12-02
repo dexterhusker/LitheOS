@@ -4,7 +4,7 @@ import type { IrisState } from '@shared/iris';
 import { Card, Note, Row, SectionTitle } from '@shared/ui/Card';
 import { ShieldIcon } from '@shared/ui/icons';
 import { ActivityLog } from '@shared/ui/iris/ActivityLog';
-import { PermissionsCard } from '@shared/ui/iris/Permissions';
+import { AppAccessCard, PermissionsCard } from '@shared/ui/iris/Permissions';
 import { useVoice, VoiceCard } from '@shared/ui/iris/Voice';
 import { ComingLaterPill } from '@shared/ui/Pills';
 import { Toggle } from '@shared/ui/Toggle';
@@ -42,6 +42,9 @@ export function PermissionsView({ state: s }: { state: IrisState }) {
             <Toggle label={t('iris.perm.screen')} checked={false} disabled onChange={() => undefined} />
           </Row>
         </PermissionsCard>
+
+        <SectionTitle>{t('iris.apps.title')}</SectionTitle>
+        <AppAccessCard s={s} />
 
         <SectionTitle>{t('iris.voice.title')}</SectionTitle>
         <VoiceCard s={s} voice={settings.voice} full />

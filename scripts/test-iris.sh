@@ -79,7 +79,9 @@ echo "== the service"
 node -e "import('./scripts/settings-panels.mjs').then(m => process.stdout.write('--define:__PANELS__=' + JSON.stringify(m.settingsPanels())))" >"$T/panels.arg" || exit 1
 if npx esbuild scripts/iris-tests/main.ts --bundle --platform=node --format=cjs --target=node22 --log-level=warning \
   "$(cat "$T/panels.arg")" --outfile="$T/tests.cjs" &&
-  IRIS_REPO="$DEV" IRIS_POLICIES="$T/policies" node --test-reporter=spec "$T/tests.cjs" >"$T/tests.log" 2>&1; then
+  # (a test that fails with a model server open would keep node running for ever: a time limit ends it;
+  # IRIS_ONLY="words in a test name" runs only those)
+  IRIS_REPO="$DEV" IRIS_POLICIES="$T/policies" timeout 900 node --test-force-exit --test-reporter=spec ${IRIS_ONLY:+--test-name-pattern="$IRIS_ONLY"} "$T/tests.cjs" >"$T/tests.log" 2>&1; then
   ok
 else
   no "service tests (above and below)"

@@ -7,7 +7,7 @@ import { Card, Disclosure, Note, Row, SectionTitle } from '@shared/ui/Card';
 import { ShieldIcon, SparkleIcon } from '@shared/ui/icons';
 import { ActivityLog } from '@shared/ui/iris/ActivityLog';
 import { hardwareText, ModelRows } from '@shared/ui/iris/Models';
-import { PermissionsCard } from '@shared/ui/iris/Permissions';
+import { AppAccessCard, PermissionsCard } from '@shared/ui/iris/Permissions';
 import { VoiceCard } from '@shared/ui/iris/Voice';
 import { Select } from '@shared/ui/Select';
 import { Spinner } from '@shared/ui/Spinner';
@@ -23,6 +23,7 @@ export const SEARCH: SearchEntry[] = [
   { page: 'iris', anchor: 'models', label: 'settings.iris.models', kw: 'settings.kw.irisModels' },
   { page: 'iris', anchor: 'ide', label: 'settings.iris.ide', desc: 'settings.iris.ide.desc', kw: 'settings.kw.irisIde' },
   { page: 'iris', anchor: 'permissions', label: 'settings.iris.permissions', kw: 'settings.kw.irisPerms' },
+  { page: 'iris', anchor: 'apps', label: 'iris.apps.title', desc: 'iris.apps.desc', kw: 'settings.kw.irisApps' },
   { page: 'iris', anchor: 'follow', label: 'iris.follow', kw: 'settings.kw.irisPerms' },
   { page: 'iris', anchor: 'audit', label: 'settings.iris.audit', desc: 'settings.iris.audit.desc', kw: 'settings.kw.irisLog' },
 ];
@@ -237,6 +238,9 @@ export function IrisPage({ navigate }: { navigate: Navigate }) {
 
       <SectionTitle anchor="permissions">{t('settings.iris.permissions')}</SectionTitle>
       <PermissionsCard s={s} perms={settings.perms} />
+
+      <SectionTitle anchor="apps">{t('iris.apps.title')}</SectionTitle>
+      <AppAccessCard s={s} />
 
       <SectionTitle anchor="audit">{t('settings.iris.audit')}</SectionTitle>
       <Card>
